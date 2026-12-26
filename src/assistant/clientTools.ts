@@ -463,6 +463,14 @@ export function resolveStep(container: any, step: string, path: string): string 
   return Number(step);
 }
 
+/** A replaced list item is still the one its path names, also when the new value leaves that out. */
+function keepKey(value: unknown, old: any, steps: string[]): unknown {
+  const [list, last] = steps.slice(-2);
+  const key = last.match(/^(id|name|refId)=/)?.[1] ?? { panels: 'id', targets: 'refId', list: 'name' }[list];
+  const missing = key && old?.[key] !== undefined && isPlainObject(value) && (value[key] ?? null) === null;
+  return missing ? { ...value, [key]: old[key] } : value;
+}
+
 /** JSON Patch (add/replace/remove) with "id=N" path segments selecting array items by id. */
 export function applyPatch<T>(doc: T, ops: PatchOp[]): T {
   const out = JSON.parse(JSON.stringify(doc));
@@ -492,7 +500,8 @@ export function applyPatch<T>(doc: T, ops: PatchOp[]): T {
       if (index > parent.length || (index === parent.length && op.op !== 'add')) {
         throw new Error(`There is no item ${steps[steps.length - 1]} at "${op.path}" (the list has ${parent.length})`);
       }
-      parent.splice(index, op.op === 'add' ? 0 : 1, ...(op.op === 'remove' ? [] : [op.value]));
+      const value = op.op === 'replace' ? keepKey(op.value, parent[index], steps) : op.value;
+      parent.splice(index, op.op === 'add' ? 0 : 1, ...(op.op === 'remove' ? [] : [value]));
     } else if (op.op === 'remove') {
       if (!(last in parent)) {
         throw new Error(`Path not found: "${op.path}"`);
@@ -1022,6 +1031,21 @@ async function editFrom(
 }
 
 /** Whether a spec has the panels of a saved dashboard's classic JSON. */
+/** Whether a new, unsaved dashboard has something the user added: panels, variables, links or annotations. */
+export function hasOwnContent(spec: Args): boolean {
+  // Grafana can start a new dashboard with empty filter variables of its own.
+  const own = (v: Args) =>
+    v.kind === 'AdhocVariable'
+      ? Boolean(v.spec?.filters?.length)
+      : v.kind !== 'GroupByVariable' || Boolean([v.spec?.current?.value ?? []].flat().filter(Boolean).length);
+  return Boolean(
+    Object.keys(spec.elements ?? {}).length ||
+    spec.links?.length ||
+    spec.variables?.some(own) ||
+    spec.annotations?.some((a: Args) => !a.spec?.builtIn)
+  );
+}
+
 function samePanels(spec: Args, saved: Args): boolean {
   const ids = (dash: Args) =>
     flatPanels(dash)
@@ -1128,9 +1152,9 @@ function dashboardTools(api: DashboardMutationAPI, typeOf: DatasourceTypeOf): Cl
         const here = locationService.getLocation();
         if (here.pathname === '/dashboard/new') {
           const open = await readSpec(api).catch(() => undefined);
-          if (Object.keys(open?.elements ?? {}).length) {
+          if (open && hasOwnContent(open)) {
             return fail(
-              `Nothing was created: a new dashboard that isn't saved yet, "${open!.title}", is already open. Tell the user to save or discard it first, or change it with edit_dashboard.`
+              `Nothing was created: a new dashboard that isn't saved yet, "${open.title}", is already open. Tell the user to save or discard it first, or change it with edit_dashboard.`
             );
           }
           // Grafana reloads a new dashboard for another folder without a sign of it; from another page it's clear.
@@ -1359,6 +1383,30 @@ function byPath(settings: Args, path = ''): Array<[string, unknown]> {
   );
 }
 
+/** What Grafana's API shows instead of a saved secret. */
+const REDACTED = '[REDACTED]';
+
+/** Settings given by the model, without the secrets it only saw as redacted: those stay as they are. */
+function withoutRedacted(settings: unknown): Args {
+  return Object.fromEntries(
+    Object.entries(isPlainObject(settings) ? settings : {}).flatMap(([k, v]) =>
+      v === REDACTED ? [] : [[k, isPlainObject(v) ? withoutRedacted(v) : v]]
+    )
+  );
+}
+
+/** `changes` merged into `settings` at every level; lists and plain values are replaced. */
+function mergeSettings(settings: Args, changes: Args): Args {
+  const out = { ...settings };
+  for (const [k, v] of Object.entries(changes)) {
+    if (FORBIDDEN_KEYS.has(k)) {
+      throw new Error(`Invalid setting "${k}"`);
+    }
+    out[k] = isPlainObject(v) ? mergeSettings(isPlainObject(out[k]) ? out[k] : {}, v) : v;
+  }
+  return out;
+}
+
 /**
  * Settings and secrets go into an integration together: the form keeps a new
  * secret with the settings. `secureFields` says which secrets are already
@@ -1366,8 +1414,9 @@ function byPath(settings: Args, path = ''): Array<[string, unknown]> {
  * Reset button does.
  */
 function setIntegration(item: Args, settings: unknown, secrets: unknown) {
-  Object.assign(item.settings, isPlainObject(settings) ? settings : {});
-  const given = byPath(isPlainObject(secrets) ? secrets : {});
+  const changes = withoutRedacted(settings);
+  item.settings = mergeSettings(item.settings, changes);
+  const given = byPath(withoutRedacted(secrets));
   for (const [path, value] of given) {
     const keys = path.split('.');
     if (keys.some((k) => FORBIDDEN_KEYS.has(k))) {
@@ -1378,7 +1427,7 @@ function setIntegration(item: Args, settings: unknown, secrets: unknown) {
     parent[last] = value;
   }
   const saved = item.secureFields;
-  const replaced = [...given, ...byPath(isPlainObject(settings) ? settings : {}).filter(([path]) => saved[path])];
+  const replaced = [...given, ...byPath(changes).filter(([path]) => saved[path])];
   item.secureFields = { ...saved, ...Object.fromEntries(replaced.map(([path]) => [path, ''])) };
 }
 
@@ -1388,8 +1437,9 @@ export function mergeIntegrations(items: Args[], changes: Args[]): Args[] {
   const removed = new Set<number>();
   changes.forEach((c, n) => {
     const index = c.index === undefined || c.index === null || c.index === '' ? undefined : Number(c.index);
-    if (index === undefined ? c.remove : !items[index]) {
-      const valid = items.map((it, i) => `${i} (${it.type})`).join(', ') || 'none';
+    // Deleting one in the form only marks it until the form is saved.
+    if (index === undefined ? c.remove : !items[index] || items[index].__deleted) {
+      const valid = items.flatMap((it, i) => (it.__deleted ? [] : `${i} (${it.type})`)).join(', ') || 'none';
       throw new Error(
         `${index === undefined ? 'To remove an integration, give its index' : `There is no integration with index ${c.index}`}. Existing ones: ${valid}`
       );
@@ -1424,7 +1474,8 @@ export function mergeIntegrations(items: Args[], changes: Args[]): Args[] {
   return out.filter((_, i) => !removed.has(i));
 }
 
-const SECRET_NAME = /pass(word|phrase)|secret|token|credentials|(api|private|access|integration|service|client)_?key/i;
+const SECRET_NAME =
+  /pass(word|phrase)|secret|token|credentials|(api|private|access|integration|service|client|user)_?key/i;
 
 /** Services where knowing the address is enough to post messages. */
 const SECRET_URL = new Set(['slack', 'discord', 'googlechat', 'teams', 'dingding', 'victorops', 'wecom']);
@@ -1453,10 +1504,25 @@ export function splitSecrets(item: Args): { settings: Args; secrets: string[] } 
   return { settings: visible(item.settings ?? {}), secrets: [...secrets] };
 }
 
+/** The integrations a change is about, told apart by a setting, so a mix-up is noticed before saving. */
+export function changedIntegrations(items: Args[], changes: Args[]): string {
+  return changes
+    .map((c) => {
+      const old = c.index === undefined || c.index === null || c.index === '' ? undefined : items[Number(c.index)];
+      if (!old) {
+        return `added ${c.type ?? 'email'}`;
+      }
+      const [setting] = byPath(splitSecrets(old).settings).filter(([, v]) => v && typeof v !== 'object');
+      const which = `${c.index} (${old.type}${setting ? `, ${setting[0]} was ${String(setting[1]).slice(0, 80)}` : ''})`;
+      return `${c.remove ? 'removed' : 'changed'} ${which}`;
+    })
+    .join('; ');
+}
+
 const INTEGRATIONS_ARG = {
   type: 'array',
   description:
-    'Integrations: [{index (edit: which existing one, 0-based; omit to add), type ("email"|"telegram"|"webhook"|"slack"|...), settings {...} (merged), secure_settings {...secrets, e.g. bottoken} , disable_resolve_message, remove: true}]',
+    'Integrations: [{index (edit: which existing one, 0-based, from get_current; omit to add), type ("email"|"telegram"|"webhook"|"slack"|...), settings {...} (merged at every level; null clears one), secure_settings {...secrets, e.g. bottoken} , disable_resolve_message, remove: true}]',
   items: { type: 'object' },
 };
 
@@ -1517,7 +1583,7 @@ function contactPointTools(): ClientTool[] {
     ),
     tool(
       'edit_contact_point',
-      'Change a contact point, unsaved: opens its edit form with your changes filled in. Integration changes merge into the existing ones by index (read them first with get_current or alerting_manage_routing). ' +
+      "Change a contact point, unsaved: opens its edit form with your changes filled in. Integration changes merge into the existing ones by index (open it with open_contact_point and take them from get_current: alerting_manage_routing lists them in another order). Leave out secrets you don't change. " +
         UNSAVED,
       {
         name: { type: 'string', description: 'Current name.' },
@@ -1549,9 +1615,13 @@ function contactPointTools(): ClientTool[] {
         if (typeof args.new_name === 'string' && args.new_name) {
           changes.name = args.new_name;
         }
+        let what = '';
         if (Array.isArray(args.integrations)) {
           try {
-            changes.items = mergeIntegrations(form.getValues('items') ?? [], args.integrations);
+            const items = form.getValues('items') ?? [];
+            // Described first: the form's own values may change with the form.
+            what = changedIntegrations(items, args.integrations);
+            changes.items = mergeIntegrations(items, args.integrations);
           } catch (e) {
             return fail(`The form is open but unchanged. ${e instanceof Error ? e.message : String(e)}.`);
           }
@@ -1560,7 +1630,7 @@ function contactPointTools(): ClientTool[] {
           return formFailed();
         }
         return ok(
-          `Opened contact point "${args.name}" with ${Object.keys(changes).join(', ') || 'no'} changes filled in. ${UNSAVED}`
+          `Opened contact point "${args.name}" with ${Object.keys(changes).join(', ') || 'no'} changes filled in${what ? `: ${what}` : ''}. ${UNSAVED}`
         );
       }
     ),
@@ -1816,15 +1886,20 @@ export async function currentView(api: DashboardMutationAPI | undefined, whole =
       page,
       form: {
         name: v.name,
-        integrations: (v.items ?? []).map((i: Args, index: number) => {
+        integrations: (v.items ?? []).flatMap((i: Args, index: number) => {
+          if (i.__deleted) {
+            return [];
+          }
           const { settings, secrets } = splitSecrets(i);
-          return {
-            index,
-            type: i.type,
-            settings,
-            secrets_set: secrets,
-            disable_resolve_message: i.disableResolveMessage,
-          };
+          return [
+            {
+              index,
+              type: i.type,
+              settings,
+              secrets_set: secrets,
+              disable_resolve_message: i.disableResolveMessage,
+            },
+          ];
         }),
       },
     };

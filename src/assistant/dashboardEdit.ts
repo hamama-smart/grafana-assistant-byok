@@ -155,8 +155,13 @@ function followPanelDatasource(before: Json, after: Json, notes: string[]): Json
     }
     return { ...after, targets };
   }
+  // An edit that moves one of the queries itself means the others to stay with the data source they name.
+  const oldTargets = new Map(old.map((t) => [t.refId, t]));
+  const explicit = given.some(
+    (t) => t.datasource && oldTargets.has(t.refId) && !same(t.datasource, oldTargets.get(t.refId)!.datasource)
+  );
   const targets = given.map((t) =>
-    !t.datasource || isMixed(t.datasource) || same(t.datasource, before.datasource)
+    !t.datasource || isMixed(t.datasource) || (!explicit && same(t.datasource, before.datasource))
       ? { ...t, datasource: after.datasource }
       : t
   );
@@ -211,6 +216,8 @@ function editElement(original: Json, before: Json, after: Json, resolve: TypeRes
   const out = applyChanges(original, shell(from), shell(to));
   const data = original.spec.data?.spec ?? {};
   const where = `panel ${after.id}`;
+  // A query that names no data source uses Grafana's default one, whatever the panel's other queries use.
+  const unnamed = new Set((from.targets ?? []).filter((t: Json) => !t.datasource).map((t: Json) => t.refId));
   return {
     ...out,
     spec: {
@@ -224,8 +231,8 @@ function editElement(original: Json, before: Json, after: Json, resolve: TypeRes
             from.targets ?? [],
             list(to.targets, `${where}: targets`),
             (t) => t.refId,
-            (t) => panelQuery(t, to.datasource, resolve),
-            (t) => panelQuery(t, from.datasource, resolve)
+            (t) => panelQuery(t, !t.datasource && unnamed.has(t.refId) ? undefined : to.datasource, resolve),
+            (t) => panelQuery(t, undefined, resolve)
           ),
           transformations: applyListChanges(
             data.transformations ?? [],
@@ -250,14 +257,29 @@ const arrangement = (groups: PanelGroup[]) =>
 /** Changes one grid, or rows of grids: the layouts classic JSON can show. */
 function editGrid(layout: Json, view: ClassicView, after: Json, nameOf: (id: number) => string, notes: string[]): Json {
   const oldGroups = groupPanels(view.dash);
+  const oldPlaces = new Map(oldGroups.flatMap((g) => g.items.map((i) => [i.panel.id, { ...i, row: g.row }] as const)));
   const known = new Set(flatPanels(view.dash).map((p) => p.id));
   const headers = list(after.panels, 'panels').filter(isRow);
   // Right below a row's last panel is where the next header is: a new panel there belongs to the
   // upper row, unless that one is closed and would hide it.
-  const groups = groupPanels(after, (p) => {
-    const above = headers.filter((r) => r.gridPos?.y < p.gridPos.y).sort((a, b) => b.gridPos.y - a.gridPos.y)[0];
-    return !known.has(p.id) && !above?.collapsed;
-  });
+  const groups = groupPanels(
+    after,
+    (p) => {
+      const above = headers.filter((r) => r.gridPos?.y < p.gridPos.y).sort((a, b) => b.gridPos.y - a.gridPos.y)[0];
+      if (!known.has(p.id)) {
+        return !above?.collapsed;
+      }
+      // So does a panel of that row that was moved there.
+      const old = oldPlaces.get(p.id);
+      return (
+        old !== undefined &&
+        old.row?.id === above?.id &&
+        Boolean(old.panel.gridPos) &&
+        old.panel.gridPos.y !== p.gridPos.y
+      );
+    },
+    (r) => !view.rows.has(r.id)
+  );
   if (same(arrangement(oldGroups), arrangement(groups))) {
     return layout;
   }
@@ -267,7 +289,6 @@ function editGrid(layout: Json, view: ClassicView, after: Json, nameOf: (id: num
       (l?.spec?.items ?? []).map((i: Json) => [i.spec.element.name, i] as const)
     )
   );
-  const oldPlaces = new Map(oldGroups.flatMap((g) => g.items.map((i) => [i.panel.id, { ...i, row: g.row }] as const)));
   const items = (g: PanelGroup) =>
     g.items.map(({ panel, pos }) => {
       const name = nameOf(panel.id);
@@ -404,8 +425,14 @@ export function editSpec(
     }
   });
   const rows = list(after.panels, 'panels').filter(isRow);
-  const oldRows = new Map(before.panels.filter(isRow).map((r: Json) => [r.id, r]));
+  const oldRows = new Map<number, Json>(before.panels.filter(isRow).map((r: Json) => [r.id, r]));
   assignIds(rows, [...view.rows.keys(), ...panels.map((p) => p.id)], (r) => same(r, oldRows.get(r.id)));
+  rows.forEach((r) => {
+    const old = oldRows.get(r.id);
+    if (old?.gridPos) {
+      r.gridPos = { ...old.gridPos, ...r.gridPos };
+    }
+  });
   prepare?.(after, new Set(oldPanels.keys()));
 
   // Elements: unchanged panels keep theirs as it is.

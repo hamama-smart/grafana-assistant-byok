@@ -472,12 +472,17 @@ function placeMissing(panels: Json[], top = 0) {
  * Sorts classic panels into rows, with positions relative to the row (as v2
  * layouts have them). A row header is as wide as the dashboard, so a panel
  * can't really be at its height: `isAbove` says which ones there were meant for
- * the end of the row above.
+ * the end of the row above. Of two rows at one height the one `isNew` recognises
+ * comes first, so the other keeps its panels.
  */
-export function groupPanels(dash: Json, isAbove: (p: Json) => boolean = () => false): PanelGroup[] {
+export function groupPanels(
+  dash: Json,
+  isAbove: (p: Json) => boolean = () => false,
+  isNew: (row: Json) => boolean = () => false
+): PanelGroup[] {
   const panels = [...list(dash.panels, 'panels')];
   placeMissing(panels);
-  const order = (p: Json) => (isRow(p) ? 1 : isAbove(p) ? 0 : 2);
+  const order = (p: Json) => (isRow(p) ? (isNew(p) ? 1 : 2) : isAbove(p) ? 0 : 3);
   panels.sort(
     (a, b) =>
       a.gridPos.y - b.gridPos.y ||
@@ -489,14 +494,17 @@ export function groupPanels(dash: Json, isAbove: (p: Json) => boolean = () => fa
     const g = panel.gridPos;
     group.items.push({ panel, pos: { x: g.x ?? 0, y: Math.max(0, g.y - top), w: g.w ?? 12, h: g.h ?? 8 } });
   };
-  for (const p of panels) {
+  for (const [n, p] of panels.entries()) {
     if (isRow(p)) {
       const group: PanelGroup = { row: p, items: [] };
       groups.push(group);
       // Collapsed rows keep their panels inside, at the height they had when the row was closed.
       const inside = list(p.panels, 'panels of a row');
-      placeMissing(inside, p.gridPos.y + 1);
-      const top = Math.min(...inside.map((c) => c.gridPos.y));
+      // Added to a closed row whose own panels are listed below its header: placed like those.
+      const nextRow = panels.findIndex((r, i) => i > n && isRow(r));
+      const below = panels.slice(n + 1, nextRow === -1 ? undefined : nextRow);
+      placeMissing(inside, Math.max(p.gridPos.y + 1, bottomOf(below)));
+      const top = below.length ? p.gridPos.y + 1 : Math.min(...inside.map((c) => c.gridPos.y));
       inside.forEach((c) => add(group, c, top));
       continue;
     }

@@ -84,14 +84,15 @@ export function listPanels(root: ParentNode = document): PanelInfo[] {
   });
 }
 
-/** Finds a panel by id ("3", "panel-3") or title (exact, then partial; case-insensitive). */
-export function findPanel(panels: PanelInfo[], query: string): PanelInfo | undefined {
+/** Finds a panel by id ("3", "panel-3") or title (exact, then `partial`; case-insensitive). */
+export function findPanel(panels: PanelInfo[], query: string, partial = true): PanelInfo | undefined {
   const q = query.trim().toLowerCase();
   const id = q.replace(/^panel-/, '');
   return (
     panels.find((p) => p.id === id) ??
     panels.find((p) => p.title.toLowerCase() === q) ??
-    panels.find((p) => p.title.toLowerCase().includes(q))
+    // Part of a title may be a number too, but a number asks for that one panel.
+    (partial && !/^(panel-)?\d+$/.test(q) ? panels.find((p) => p.title.toLowerCase().includes(q)) : undefined)
   );
 }
 
@@ -201,18 +202,30 @@ export async function capturePage(opts: CaptureOptions, signal?: AbortSignal): P
   if (onDashboard && panels.length > 0) {
     const title = dashboardTitle();
     if (opts.panel) {
-      const panel = findPanel(panels, opts.panel);
-      if (!panel) {
-        throw new Error(
-          `No panel matches "${opts.panel}". Panels: ${panels.map((p) => `${p.id}: ${p.title || '(untitled)'}`).join('; ')}`
-        );
-      }
       const body = document.querySelector<HTMLElement>(BODY);
       const scrollTop = body?.scrollTop ?? 0;
-      panel.el.scrollIntoView({ block: 'center' });
       try {
+        let panel = findPanel(panels, opts.panel, false);
+        if (!panel) {
+          // It may be further down, where nothing was drawn yet.
+          if (body) {
+            await renderAllPanels(body, signal);
+          }
+          const drawn = listPanels();
+          panel = findPanel(drawn, opts.panel);
+          if (!panel) {
+            throw new Error(
+              `No panel matches "${opts.panel}". Panels in closed rows and in other tabs aren't shown. Panels: ${drawn.map((p) => `${p.id}: ${p.title || '(untitled)'}`).join('; ')}`
+            );
+          }
+        }
+        panel.el.scrollIntoView({ block: 'center' });
         await settle(signal);
-        return await render(panel.el, `panel "${panel.title || panel.id}" (id ${panel.id}) on dashboard "${title}"`);
+        return await render(
+          panel.el,
+          `panel "${panel.title || panel.id}" (id ${panel.id}) on dashboard "${title}"`,
+          opts.part
+        );
       } finally {
         if (body) {
           body.scrollTop = scrollTop;

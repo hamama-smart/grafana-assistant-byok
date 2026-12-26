@@ -3,9 +3,11 @@ import {
   alertDraftUrl,
   applyPatch,
   buildClientTools,
+  changedIntegrations,
   dashboardToOpen,
   durationMs,
   exploreUrl,
+  hasOwnContent,
   mergeIntegrations,
   neutralThresholds,
   normalizeRuleQueries,
@@ -604,6 +606,19 @@ describe('dashboard tools', () => {
     expect(api.applied).toEqual([]);
   });
 
+  it("knows a new dashboard the user started from one with only Grafana's own parts", () => {
+    const spec = { ...specOf('Draft', 0) };
+    const filters = (list: object[]) => ({ kind: 'AdhocVariable', spec: { name: 'f', filters: list } });
+    const groupBy = (value: unknown) => ({ kind: 'GroupByVariable', spec: { name: 'g', current: { value } } });
+    expect(hasOwnContent(spec)).toBe(false);
+    expect(hasOwnContent({ ...spec, variables: [filters([]), groupBy([]), groupBy('')] })).toBe(false);
+    expect(hasOwnContent({ ...spec, variables: [filters([{ key: 'a' }])] })).toBe(true);
+    expect(hasOwnContent({ ...spec, variables: [{ kind: 'CustomVariable', spec: { name: 'c' } }] })).toBe(true);
+    expect(hasOwnContent({ ...spec, links: [{ title: 'l' }] })).toBe(true);
+    expect(hasOwnContent({ ...spec, annotations: [...spec.annotations, { spec: { name: 'a' } }] })).toBe(true);
+    expect(hasOwnContent(specOf('Draft'))).toBe(true);
+  });
+
   it('refuses the whole JSON of another dashboard than the open one, unless told where it goes', async () => {
     const api = liveApi({ 'node-exporter': specOf('Exporter') });
     const edit = (args: object) => toolOf(api, 'edit_dashboard').run({ ...args }, signal);
@@ -723,6 +738,60 @@ describe('alerting arguments', () => {
     expect(items[0].secureFields.password).toBe(true);
   });
 
+  it('keeps saved secrets the model only saw as redacted', () => {
+    const items = [
+      {
+        type: 'webhook',
+        settings: { url: 'u', username: 'n' },
+        secureFields: { password: true, 'http_config.oauth2.client_secret': true },
+      },
+    ];
+    const seen = {
+      url: 'new',
+      username: 'n',
+      password: '[REDACTED]',
+      http_config: { oauth2: { client_id: 'i', client_secret: '[REDACTED]' } },
+    };
+    const [edited] = mergeIntegrations(items, [
+      { index: 0, settings: seen, secure_settings: { password: '[REDACTED]' } },
+    ]);
+    expect(edited.settings).toEqual({ url: 'new', username: 'n', http_config: { oauth2: { client_id: 'i' } } });
+    expect(edited.secureFields).toEqual(items[0].secureFields);
+  });
+
+  it('merges nested settings, so what is not mentioned stays', () => {
+    const oauth2 = { client_id: 'i', client_secret: 'typed', token_url: 'old', scopes: ['a', 'b'] };
+    const items = [{ type: 'webhook', settings: { url: 'u', http_config: { oauth2 } }, secureFields: {} }];
+    const change = (settings: object) => mergeIntegrations(items, [{ index: 0, settings }])[0].settings;
+    expect(change({ http_config: { oauth2: { token_url: 'new', scopes: ['c'] } } })).toEqual({
+      url: 'u',
+      http_config: { oauth2: { ...oauth2, token_url: 'new', scopes: ['c'] } },
+    });
+    expect(change({ url: null }).url).toBeNull();
+    expect(items[0].settings.http_config.oauth2).toEqual(oauth2);
+    expect(() => change(JSON.parse('{"a": {"__proto__": {"x": 1}}}'))).toThrow('Invalid setting');
+  });
+
+  it('leaves out integrations deleted in the form, and keeps the numbers of the others', () => {
+    const items = [
+      { type: 'slack', settings: {}, __deleted: true },
+      { type: 'slack', settings: { recipient: '#ops' } },
+    ];
+    expect(() => mergeIntegrations(items, [{ index: 0, settings: {} }])).toThrow('Existing ones: 1 (slack)');
+    const out = mergeIntegrations(items, [{ index: 1, settings: { recipient: '#dev' } }]);
+    expect(out).toMatchObject([{ __deleted: true }, { settings: { recipient: '#dev' } }]);
+  });
+
+  it('says which integrations a change is about, without their secrets', () => {
+    const items = [
+      { type: 'telegram', settings: { bottoken: 'secret', chatid: '12' } },
+      { type: 'email', settings: { addresses: 'a@b.c' } },
+    ];
+    expect(changedIntegrations(items, [{ index: '0' }, { index: 1, remove: true }, { type: 'slack' }])).toBe(
+      'changed 0 (telegram, chatid was 12); removed 1 (email, addresses was a@b.c); added slack'
+    );
+  });
+
   it('starts empty when an integration gets another type', () => {
     const items = [{ type: 'webhook', settings: { url: 'u' }, secureFields: { password: true } }];
     expect(mergeIntegrations(items, [{ index: 0, type: 'email', settings: { addresses: 'a' } }])[0]).toMatchObject({
@@ -745,6 +814,10 @@ describe('alerting arguments', () => {
     const settings = { url: 'https://hooks.example/T0/B0', recipient: '#ops' };
     expect(splitSecrets({ type: 'slack', settings })).toEqual({ settings: { recipient: '#ops' }, secrets: ['url'] });
     expect(splitSecrets({ type: 'webhook', settings }).settings).toEqual(settings);
+    expect(splitSecrets({ type: 'pushover', settings: { apiToken: 't', userKey: 'k', device: 'd' } })).toEqual({
+      settings: { device: 'd' },
+      secrets: ['apiToken', 'userKey'],
+    });
   });
 
   it("keeps the negation of matchers in Alertmanager's own format", () => {

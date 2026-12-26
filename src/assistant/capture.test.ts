@@ -33,6 +33,14 @@ describe('panel lookup', () => {
     expect(findPanel(panels, 'water ph')?.id).toBe('7');
     expect(findPanel(panels, 'oxygen')?.id).toBe('2');
     expect(findPanel(panels, 'nothing')).toBeUndefined();
+    expect(findPanel(panels, 'oxygen', false)).toBeUndefined();
+  });
+
+  it('takes a number for an id, not for a part of a title', () => {
+    document.body.innerHTML = panel('7', 'Top 3 hosts') + panel('8', '404');
+    expect(findPanel(listPanels(), '3')).toBeUndefined();
+    expect(findPanel(listPanels(), 'panel-3')).toBeUndefined();
+    expect(findPanel(listPanels(), '404')?.id).toBe('8');
   });
 });
 
@@ -47,6 +55,35 @@ describe('capturePage', () => {
     el.scrollIntoView = jest.fn();
     size(el, 600, 300);
     expect(await capturePage({ panel: 'water ph' })).toMatchObject({ width: 600, height: 300, scale: 1 });
+  });
+
+  it('draws the panels further down before it takes one for missing, and prefers the exact title', async () => {
+    document.body.innerHTML = `<div data-testid="data-testid DashboardSidebarSplitter body container">${panel('7', 'CPU per core')}</div>`;
+    const body = document.body.firstElementChild as HTMLElement;
+    Object.defineProperty(body, 'scrollHeight', { value: 500 });
+    Element.prototype.scrollIntoView = jest.fn();
+    let top = 40;
+    Object.defineProperty(body, 'scrollTop', {
+      get: () => top,
+      set: (y: number) => {
+        top = y;
+        if (y >= 400 && !body.querySelector('[data-viz-panel-id="panel-9"]')) {
+          body.insertAdjacentHTML('beforeend', panel('9', 'CPU'));
+        }
+      },
+    });
+    expect((await capturePage({ panel: 'cpu' })).description).toContain('panel "CPU" (id 9)');
+    expect(top).toBe(40);
+    await expect(capturePage({ panel: '3' })).rejects.toThrow(/No panel matches "3".*closed rows.*9: CPU/);
+    expect(top).toBe(40);
+  });
+
+  it('captures the asked part of one tall panel', async () => {
+    document.body.innerHTML = panel('7', 'Logs');
+    const el = document.querySelector('[data-viz-panel-key]')!;
+    size(el, 1400, 2300);
+    el.scrollIntoView = jest.fn();
+    expect(await capturePage({ panel: '7', part: 2 })).toMatchObject({ part: 2, parts: 2, height: 800 });
   });
 
   it('captures a tall dashboard in parts at a readable size', async () => {

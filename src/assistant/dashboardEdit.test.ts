@@ -306,6 +306,31 @@ describe('editing a dashboard', () => {
       expect(notes).toEqual([]);
     });
 
+    it('leaves the other queries where they are when the edit moves one of them itself', () => {
+      const prom = { type: 'prometheus', uid: 'prom' };
+      const { spec } = patch(
+        withQueries('prom', 'prom'),
+        set({ uid: 'pg' }),
+        { op: 'replace', path: '/panels/id=1/targets/0/datasource', value: { uid: 'pg' } },
+        { op: 'replace', path: '/panels/id=1/targets/1/datasource', value: prom }
+      );
+      expect(queries(spec)).toEqual([
+        ['A', 'postgres', 'pg'],
+        ['B', 'prometheus', 'prom'],
+      ]);
+    });
+
+    it('can give a query on the default data source the one its neighbour uses', () => {
+      const spec = withQueries('prom', undefined);
+      const path = '/panels/id=1/targets/1';
+      const result = patch(spec, { op: 'add', path: `${path}/datasource`, value: { type: 'prometheus', uid: 'prom' } });
+      expect(result.changed).toBe(true);
+      expect(queries(result.spec)[1]).toEqual(['B', 'prometheus', 'prom']);
+      // Another change of it doesn't move it off the default one.
+      const other = patch(spec, { op: 'replace', path: `${path}/expr`, value: 'down' });
+      expect(queries(other.spec)[1]).toEqual(['B', '', undefined]);
+    });
+
     it('says so when the change reached no query', () => {
       expect(patch(withQueries(), set({ uid: 'pg' }))).toMatchObject({
         changed: false,
@@ -338,6 +363,81 @@ describe('editing a dashboard', () => {
       expect.stringMatching(/New panel 8 "New" is now /),
       'New panel 9 "New" is now in row "Rest".',
     ]);
+  });
+
+  describe('rows', () => {
+    /** Row A: panels 1 and 2 side by side, then row B with panel 3 (headers 10000 and 10001). */
+    const twoRows = (closed = false) => {
+      const beside = item('panel-2');
+      beside.spec.x = 12;
+      const row = (title: string, layout: Json, extra: Json = {}) => ({
+        kind: 'RowsLayoutRow',
+        spec: { title, collapse: false, conditionalRendering: rule, layout, ...extra },
+      });
+      return base({
+        layout: {
+          kind: 'RowsLayout',
+          spec: {
+            rows: [row('A', grid(item('panel-1'), beside)), row('B', grid(item('panel-3')), { collapse: closed })],
+          },
+        },
+      });
+    };
+    const rowsOf = (spec: Json) =>
+      spec.layout.spec.rows.map((r: Json) => [
+        r.spec.title,
+        ...r.spec.layout.spec.items.map((i: Json) => `${i.spec.element.name.slice(6)}@${i.spec.x},${i.spec.y}`),
+      ]);
+    const headers = (spec: Json) => v2ToClassic(spec).panels.filter((p: Json) => p.type === 'row');
+
+    it('keeps a panel moved to the bottom of its row in that row', () => {
+      const spec = twoRows();
+      const [, b] = headers(spec);
+      const moveTo = (id: number, x: number, y: number) =>
+        patch(spec, { op: 'replace', path: `/panels/id=${id}/gridPos`, value: { x, y, w: 12, h: 8 } });
+      const down = moveTo(2, 0, b.gridPos.y);
+      expect(rowsOf(down.spec)).toEqual([
+        ['A', '1@0,0', '2@0,8'],
+        ['B', '3@0,0'],
+      ]);
+      expect(down.notes).toEqual([]);
+      expect(rowsOf(moveTo(2, 12, b.gridPos.y + 1).spec)[1]).toContain('2@12,0');
+    });
+
+    it('puts a new row before the one at the same height, which keeps its panels', () => {
+      const spec = twoRows();
+      const [, b] = headers(spec);
+      const value = { type: 'row', title: 'N', gridPos: { ...b.gridPos } };
+      const { spec: out } = patch(spec, { op: 'add', path: '/panels/-', value });
+      expect(rowsOf(out)).toEqual([['A', '1@0,0', '2@12,0'], ['N'], ['B', '3@0,0']]);
+      expect(out.layout.spec.rows[2]).toEqual(spec.layout.spec.rows[1]);
+    });
+
+    it('keeps the place and the hidden settings of a panel or row that is replaced without its id', () => {
+      const spec = twoRows();
+      const [a] = headers(spec);
+      const row = patch(spec, { op: 'replace', path: `/panels/id=${a.id}`, value: { type: 'row', title: 'New name' } });
+      const expected = clone(spec);
+      expected.layout.spec.rows[0].spec.title = 'New name';
+      expect(row).toMatchObject({ spec: expected, notes: [] });
+      const { spec: out, notes } = patch(spec, {
+        op: 'replace',
+        path: '/panels/id=1',
+        value: { id: null, type: 'stat', title: 'Load', targets: [] },
+      });
+      expect(out.layout).toEqual(spec.layout);
+      expect(out.elements['panel-1'].spec).toMatchObject({ title: 'Load', vizConfig: { group: 'stat' } });
+      expect(notes).toEqual([]);
+    });
+
+    it('puts a panel added to a closed row below the ones it has', () => {
+      const spec = twoRows(true);
+      const [, b] = headers(spec);
+      const add = (gridPos?: Json) =>
+        patch(spec, { op: 'add', path: `/panels/id=${b.id}/panels/-`, value: { type: 'stat', title: 'New', gridPos } });
+      expect(rowsOf(add({ x: 0, y: b.gridPos.y + 9, w: 12, h: 8 }).spec)[1].sort()).toEqual(['3@0,0', '4@0,8', 'B']);
+      expect(rowsOf(add().spec)[1].sort()).toEqual(['3@0,0', '4@0,8', 'B']);
+    });
   });
 
   it('forgets the old plugin version when the panel type changes', () => {

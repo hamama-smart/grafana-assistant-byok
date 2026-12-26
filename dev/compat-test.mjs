@@ -291,13 +291,14 @@ await saveV2(
   )
 );
 const many = Array.from({ length: 60 }, (_, i) => i + 1);
-await saveV2(
-  `${dash}-large`,
-  v2Spec('Compat large', Object.fromEntries(many.map((i) => [`panel-${i}`, v2Panel(i, `Panel ${i}`)])), {
+await saveV2(`${dash}-large`, {
+  ...v2Spec('Compat large', Object.fromEntries(many.map((i) => [`panel-${i}`, v2Panel(i, `Panel ${i}`)])), {
     kind: 'GridLayout',
     spec: { items: many.map((i) => place(`panel-${i}`, (i - 1) * 6)) },
-  })
-);
+  }),
+  // As by default: panels are drawn only once they are on the screen.
+  preload: false,
+});
 await saveV2(`${dash}-empty`, v2Spec('Compat empty', {}, { kind: 'GridLayout', spec: { items: [] } }));
 await admin('POST', '/api/v1/provisioning/contact-points', {
   name: 'Compat secret',
@@ -593,6 +594,9 @@ check(
 r = await run('get_current', { panel_ids: [60] });
 check('get_current: one panel in full', json(r.text).panels?.[0]?.targets?.length === 1, r.text);
 
+r = await run('look_at_dashboard', { panel: '60' });
+check('look_at_dashboard: a panel far down', !r.isError && /\(id 60\)/.test(r.text) && r.image, r.text);
+
 // Works under a sub-path too, and splits tall dashboards into readable parts.
 r = await run('look_at_dashboard', { part: 2 });
 const size = await page.evaluate(async (src) => {
@@ -747,6 +751,21 @@ check(
   'get_current hides a secret that is filled in',
   cur.form?.integrations?.[0]?.secrets_set?.includes('password') && !JSON.stringify(cur).includes('new-secret'),
   JSON.stringify(cur.form)
+);
+// Grafana's API shows saved secrets as [REDACTED]; sent back, that must not become the password.
+await run('open_dashboard', { uid: dash });
+r = await run('edit_contact_point', {
+  name: 'Compat secret',
+  integrations: [{ index: 0, settings: { url: 'http://127.0.0.1:9/new', username: 'compat', password: '[REDACTED]' } }],
+});
+sent = await savedSecret();
+check(
+  'edit_contact_point: a saved secret stays when the model sends it back redacted',
+  !r.isError &&
+    sent?.settings?.url === 'http://127.0.0.1:9/new' &&
+    !JSON.stringify(sent).includes('REDACTED') &&
+    sent.secureFields?.password === true,
+  `${r.text} ${JSON.stringify(sent)}`
 );
 r = await run('create_contact_point', {
   name: 'Compat telegram',
