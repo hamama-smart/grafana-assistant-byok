@@ -127,13 +127,22 @@ export function closeAnswer(added: ChatMessage[], partial: string, note: string,
     }
   }
   settle();
-  const thinks = added.some((m) => m.role === 'assistant' && m.reasoning_content !== undefined);
-  out.push({
-    role: 'assistant',
-    content: partial ? `${partial}\n\n${note}` : note,
-    ...(thinks ? { reasoning_content: '' } : {}),
-  });
+  out.push({ role: 'assistant', content: partial ? `${partial}\n\n${note}` : note });
   return out;
+}
+
+/**
+ * Servers that send `reasoning_content` want it on every assistant message, so
+ * the ones without it (written by the plugin, or saved by an older version)
+ * get an empty one. Nothing changes for other servers.
+ */
+function withReasoning(messages: ChatMessage[]): ChatMessage[] {
+  if (!messages.some((m) => m.role === 'assistant' && m.reasoning_content !== undefined)) {
+    return messages;
+  }
+  return messages.map((m) =>
+    m.role === 'assistant' && m.reasoning_content === undefined ? { ...m, reasoning_content: '' } : m
+  );
 }
 
 export const MAX_TOOL_ROUNDS = 50;
@@ -249,7 +258,7 @@ export async function runAgent(
         partial = turn.content;
       };
       const turn = await deps.complete(
-        [...messages, ...wire],
+        withReasoning([...messages, ...wire]),
         (partial) => {
           sync(partial);
           emit();

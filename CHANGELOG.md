@@ -10,7 +10,9 @@
   - A connection that breaks in the middle is reported. Before, the part that had arrived looked like the whole answer.
   - A busy provider (rate limit, overload) is asked again up to three times, and the chat says so.
   - When an answer fails, the steps that finished stay in the conversation, so the next message builds on them.
+  - When the browser's storage is full, the conversation stays on screen and says that it isn't saved.
   - Long answers aren't cut after a fixed time any more, only when the provider goes silent for three minutes.
+- **Stop really stops.** Tool calls that were still waiting no longer run after you press Stop.
 - **Edit and compare.** Edit the last message (or press the up arrow in an empty composer) and ask again. Earlier answers are kept, and you can switch between them.
 - **Conversations:** search, rename, and undo after deleting. You can read or start another conversation while an answer is being written. Two browser tabs no longer overwrite each other's messages.
 - **Layout:**
@@ -29,7 +31,7 @@
   - The assistant is told to treat what it reads as data, not as instructions.
   - Anonymous visitors can't use the organization's API key.
 - **Faster:** calls that only read run side by side, and a streaming answer redraws only itself.
-- **Other providers:** requests to OpenAI and other compatible servers no longer contain OpenRouter-only fields. Token counts work with them, and so does the thinking of servers that send `reasoning_content`. **Test connection** sends the same kind of request as a chat.
+- **Other providers:** requests to OpenAI and other compatible servers no longer contain OpenRouter-only fields. Token counts work with them, and so does the thinking of servers that send `reasoning_content`, which is now also sent back: DeepSeek's own API refuses tool calls without it. **Test connection** sends the same kind of request as a chat.
 - **Connection to Grafana's tools:** it reconnects by itself after Grafana restarts, and an expired login is renewed or explained.
 
 ## 1.4.2

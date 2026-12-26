@@ -339,6 +339,26 @@ describe('runAgent', () => {
     expect(other.seen[1][1]).not.toHaveProperty('reasoning_content');
   });
 
+  it('gives such servers the field on messages that have no reasoning too', async () => {
+    const history: ChatMessage[] = [
+      ...user,
+      { role: 'assistant', content: 'Hi', reasoning_content: 'Greet' },
+      { role: 'user', content: 'Again' },
+      { role: 'assistant', content: '[This answer failed here: timeout]' },
+      { role: 'user', content: 'And now?' },
+    ];
+    const { d, seen } = deps([text('ok')]);
+    await runAgent(history, d, () => {}, new AbortController().signal);
+    expect(seen[0].map((m) => (m.role === 'assistant' ? m.reasoning_content : '-'))).toEqual([
+      '-',
+      'Greet',
+      '-',
+      '',
+      '-',
+    ]);
+    expect(history[3]).not.toHaveProperty('reasoning_content');
+  });
+
   it('truncates large tool results', () => {
     expect(truncate('abcdef', 3)).toBe('abc\n…[truncated 3 characters]');
     expect(truncate('abc', 3)).toBe('abc');
