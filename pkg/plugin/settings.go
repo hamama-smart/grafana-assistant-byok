@@ -8,7 +8,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 )
 
-// Model is a model the admin allows users to pick.
+// Model is a model the admin recommends, with its settings.
 type Model struct {
 	// ID is the provider's model ID, e.g. "deepseek/deepseek-v4.1-flash-1214".
 	ID string `json:"id"`
@@ -22,6 +22,9 @@ type Model struct {
 	ContextLength int `json:"contextLength,omitempty"`
 	// DefaultContext is the context size users start with; 0 = min(window, 128k).
 	DefaultContext int `json:"defaultContext,omitempty"`
+	// Prices in dollars per million tokens, for providers that don't say; nil = ask the provider.
+	PromptPrice     *float64 `json:"promptPrice,omitempty"`
+	CompletionPrice *float64 `json:"completionPrice,omitempty"`
 }
 
 // Rule is one organization rule. Disabled rules are kept but not used.
@@ -82,7 +85,7 @@ func (r Rules) Prompt() string {
 type Settings struct {
 	// ProviderURL is the OpenAI-compatible base URL (OpenRouter by default).
 	ProviderURL string `json:"providerUrl"`
-	// Models are the models users may pick; the first is the default.
+	// Models are the recommended models. Users can pick any other the provider offers.
 	Models []Model `json:"models"`
 	// DefaultModel is the default model ID (must be one of Models).
 	DefaultModel string `json:"defaultModel"`
@@ -128,7 +131,7 @@ func loadSettings(s backend.AppInstanceSettings) (Settings, error) {
 	return out, nil
 }
 
-// model returns the allowed model with this ID, or nil.
+// model returns the recommended model with this ID, or nil.
 func (s Settings) model(id string) *Model {
 	for i := range s.Models {
 		if s.Models[i].ID == id {

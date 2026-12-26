@@ -19,12 +19,10 @@ import { formatTokens } from '../../assistant/budget';
 import {
   AllUsage,
   Limits,
-  Unit,
   UserUsage,
-  amountText,
   fetchAllUsage,
-  formatAmount,
-  parseAmount,
+  formatDollars,
+  parseDollars,
   parseLimits,
   resetDay,
   saveLimits,
@@ -32,51 +30,40 @@ import {
 import { errorText } from '../errorText';
 import { UsageBar } from '../usage/UsageBar';
 
-/** What was typed for each unit, so switching units and back loses nothing. */
-type Amounts = Record<Unit, string>;
 type Kind = 'default' | 'custom' | 'none';
 
 interface Row {
   uid: string;
   login: string;
   kind: Kind;
-  amounts: Amounts;
+  /** The custom limit as typed. */
+  amount: string;
 }
 
 interface Draft {
-  unit: Unit;
-  default: Amounts;
+  default: string;
   /** Users with a limit of their own, and rows the admin touched. */
   rows: Row[];
 }
 
-const UNITS = [
-  { label: 'US dollars', value: 'usd' as const },
-  { label: 'Tokens', value: 'tokens' as const },
-];
 const KINDS: Array<{ label: string; value: Kind }> = [
   { label: 'Default', value: 'default' },
   { label: 'Custom', value: 'custom' },
   { label: 'No limit', value: 'none' },
 ];
 
-const amounts = (unit: Unit, v: number | null): Amounts => ({
-  usd: '',
-  tokens: '',
-  [unit]: amountText(v, unit),
-});
+const text = (v: number | null) => (v === null ? '' : String(v));
 const same = (a: { uid: string; login: string }, b: { uid: string; login: string }) =>
   a.uid && b.uid ? a.uid === b.uid : a.login === b.login;
 
 function draftOf(l: Limits): Draft {
   return {
-    unit: l.unit,
-    default: amounts(l.unit, l.default),
+    default: text(l.default),
     rows: l.users.map(({ uid, login, limit }) => ({
       uid,
       login,
       kind: limit === null ? 'none' : 'custom',
-      amounts: amounts(l.unit, limit),
+      amount: text(limit),
     })),
   };
 }
@@ -84,15 +71,14 @@ function draftOf(l: Limits): Draft {
 /** The limits as they'd be saved; amounts that can't be read are NaN. */
 function limitsOf(d: Draft): Limits {
   return {
-    unit: d.unit,
-    default: parseAmount(d.default[d.unit], d.unit),
+    default: parseDollars(d.default),
     users: d.rows
       .filter((r) => r.kind !== 'default')
-      .map(({ uid, login, kind, amounts }) => ({
+      .map(({ uid, login, kind, amount }) => ({
         uid,
         login,
         // An empty custom limit is a mistake, not "no limit".
-        limit: kind === 'none' ? null : (parseAmount(amounts[d.unit], d.unit) ?? NaN),
+        limit: kind === 'none' ? null : (parseDollars(amount) ?? NaN),
       })),
   };
 }
@@ -104,33 +90,30 @@ async function findUsers(query: string): Promise<Array<{ uid: string; login: str
   return getBackendSrv().get('/api/org/users/lookup', { query, limit: 50 }, undefined, { showErrorAlert: false });
 }
 
-function AmountInput({
-  unit,
+function DollarInput({
   value,
   onChange,
   label,
   placeholder,
   required,
 }: {
-  unit: Unit;
   value: string;
   onChange: (text: string) => void;
   label: string;
   placeholder?: string;
   required?: boolean;
 }) {
-  const v = parseAmount(value, unit);
+  const v = parseDollars(value);
   return (
     <Input
       value={value}
       onChange={(e) => onChange(e.currentTarget.value)}
-      prefix={unit === 'usd' ? '$' : undefined}
-      suffix={unit === 'tokens' ? 'tokens' : undefined}
+      prefix="$"
       placeholder={placeholder}
       invalid={Number.isNaN(v) || (required && v === null)}
       aria-label={label}
-      inputMode={unit === 'usd' ? 'decimal' : undefined}
-      width={unit === 'usd' ? 14 : 22}
+      inputMode="decimal"
+      width={14}
     />
   );
 }
@@ -166,7 +149,6 @@ export function UsageLimits({ saved }: Props) {
     void load();
   }, [load]);
 
-  const { unit } = draft;
   const limits = limitsOf(draft);
   const changed = fingerprint(limits) !== fingerprint(stored);
   const limited = stored.default !== null || stored.users.some((u) => u.limit !== null);
@@ -181,20 +163,19 @@ export function UsageLimits({ saved }: Props) {
     });
     for (const u of used) {
       if (!draft.rows.some((r) => same(u, r))) {
-        listed.push({ uid: u.uid, login: u.login, kind: 'default', amounts: amounts('usd', null), usage: u });
+        listed.push({ uid: u.uid, login: u.login, kind: 'default', amount: '', usage: u });
       }
     }
-    const amount = (r: { usage?: UserUsage }) => (unit === 'usd' ? r.usage?.cost : r.usage?.tokens) ?? 0;
-    return listed.sort((a, b) => amount(b) - amount(a) || a.login.localeCompare(b.login));
-  }, [draft.rows, usage, unit]);
+    return listed.sort((a, b) => (b.usage?.cost ?? 0) - (a.usage?.cost ?? 0) || a.login.localeCompare(b.login));
+  }, [draft.rows, usage]);
 
   const change = (next: Partial<Draft>) => {
     setStatus(null);
     setDraft((d) => ({ ...d, ...next }));
   };
-  const changeRow = ({ uid, login, kind, amounts }: Row, next: Partial<Row>) => {
+  const changeRow = ({ uid, login, kind, amount }: Row, next: Partial<Row>) => {
     setStatus(null);
-    const row = { uid, login, kind, amounts, ...next };
+    const row = { uid, login, kind, amount, ...next };
     setDraft((d) => ({
       ...d,
       rows: d.rows.some((r) => same(r, row)) ? d.rows.map((r) => (same(r, row) ? row : r)) : [...d.rows, row],
@@ -204,10 +185,9 @@ export function UsageLimits({ saved }: Props) {
   const save = async () => {
     const wrong = limits.users.find((u) => Number.isNaN(u.limit));
     if (Number.isNaN(limits.default) || wrong) {
-      const example = unit === 'usd' ? '5 or 2.50' : '500k or 2000000';
       setStatus({
         ok: false,
-        text: `Enter an amount for ${wrong && !Number.isNaN(limits.default) ? wrong.login : 'the default limit'}, e.g. ${example}.`,
+        text: `Enter an amount for ${wrong && !Number.isNaN(limits.default) ? wrong.login : 'the default limit'}, e.g. 5 or 2.50.`,
       });
       return;
     }
@@ -245,24 +225,21 @@ export function UsageLimits({ saved }: Props) {
         {usage && ` (${resetDay(usage.resetsAt)}, midnight UTC)`}. Admins have limits too.
       </Text>
       <div className={styles.fields}>
-        <Field label="Limit by" noMargin>
-          <RadioButtonGroup options={UNITS} value={unit} onChange={(v) => change({ unit: v })} aria-label="Limit by" />
-        </Field>
         <Field label="Default monthly limit per user" description="Empty: no limit. 0: no access." noMargin>
-          <AmountInput
-            unit={unit}
-            value={draft.default[unit]}
-            onChange={(text) => change({ default: { ...draft.default, [unit]: text } })}
+          <DollarInput
+            value={draft.default}
+            onChange={(text) => change({ default: text })}
             label="Default monthly limit per user"
             placeholder="No limit"
           />
         </Field>
       </div>
 
-      {usage && !usage.costKnown && unit === 'usd' && (
-        <Alert severity={limited ? 'warning' : 'info'} title="Some costs are unknown">
-          The provider doesn’t list a price for every model, and usage of those counts as $0 unless it reports the cost.
-          Limit by tokens instead.
+      {limited && usage && usage.unpriced.length > 0 && (
+        <Alert severity="warning" title="Some models have no price">
+          Users with a limit can’t use {usage.unpriced.join(', ')}, because the provider doesn’t say what{' '}
+          {usage.unpriced.length > 1 ? 'they cost. Enter their prices' : 'it costs. Enter its price'} under Recommended
+          models.
         </Alert>
       )}
       {usage?.notSaved && (
@@ -280,7 +257,7 @@ export function UsageLimits({ saved }: Props) {
         <Text element="h4">Users</Text>
         {total.tokens > 0 && (
           <Text color="secondary" variant="bodySmall">
-            Everyone this month: {formatAmount(total.cost, 'usd')} · {formatTokens(total.tokens)} tokens
+            Everyone this month: {formatDollars(total.cost)} · {formatTokens(total.tokens)} tokens
           </Text>
         )}
         <IconButton name="sync" tooltip="Refresh usage" onClick={() => void load()} />
@@ -297,16 +274,16 @@ export function UsageLimits({ saved }: Props) {
             </thead>
             <tbody>
               {rows.map((r) => {
-                const own = parseAmount(r.amounts[unit], unit);
+                const own = parseDollars(r.amount);
                 const limit = r.kind === 'none' ? null : r.kind === 'custom' ? own : defaultLimit;
-                const used = (unit === 'usd' ? r.usage?.cost : r.usage?.tokens) ?? 0;
+                const used = r.usage?.cost ?? 0;
                 return (
                   <tr key={r.uid || `login:${r.login}`}>
                     <td className={styles.user}>{r.login || r.uid}</td>
                     <td className={styles.used}>
                       {r.usage ? (
                         <>
-                          {formatAmount(r.usage.cost, 'usd')} · {formatTokens(r.usage.tokens)} tokens
+                          {formatDollars(r.usage.cost)} · {formatTokens(r.usage.tokens)} tokens
                         </>
                       ) : (
                         <Text color="secondary">Nothing yet</Text>
@@ -323,10 +300,9 @@ export function UsageLimits({ saved }: Props) {
                           aria-label={`Limit for ${r.login}`}
                         />
                         {r.kind === 'custom' && (
-                          <AmountInput
-                            unit={unit}
-                            value={r.amounts[unit]}
-                            onChange={(text) => changeRow(r, { amounts: { ...r.amounts, [unit]: text } })}
+                          <DollarInput
+                            value={r.amount}
+                            onChange={(text) => changeRow(r, { amount: text })}
                             label={`Monthly limit for ${r.login}`}
                             required
                           />
@@ -351,7 +327,7 @@ export function UsageLimits({ saved }: Props) {
           placeholder="Set a limit for another user"
           aria-label="Set a limit for another user"
           onChange={(o) => {
-            changeRow({ uid: o.value, login: o.label ?? '', kind: 'custom', amounts: { usd: '', tokens: '' } }, {});
+            changeRow({ uid: o.value, login: o.label ?? '', kind: 'custom', amount: '' }, {});
             setAdded((n) => n + 1);
           }}
         />

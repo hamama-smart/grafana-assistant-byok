@@ -2,7 +2,9 @@ import React, { useEffect, useRef } from 'react';
 import { css, cx } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
 import { Button, Dropdown, Icon, IconButton, IconName, Menu, useStyles2 } from '@grafana/ui';
+import type { ModelOption } from '../../assistant/backendClient';
 import { testIds } from '../testIds';
+import { ModelList } from './ModelPicker';
 
 export interface Chip {
   id: string;
@@ -25,8 +27,10 @@ interface Props {
   onSend: () => void;
   onStop?: () => void;
   busy: boolean;
-  /** Typing isn't possible (not set up). */
+  /** Typing isn't possible. */
   disabled: boolean;
+  /** Why it isn't. */
+  disabledText?: string;
   /** Typing is possible, sending not yet (still loading). */
   waiting?: boolean;
   /** The last message is being edited. */
@@ -38,7 +42,12 @@ interface Props {
   modes?: Option[];
   mode?: string;
   onModeChange?: (v: string) => void;
-  models?: Option[];
+  /** The models known so far; `onModelsOpen` reads the rest. */
+  models?: ModelOption[];
+  defaultModel?: string;
+  onModelsOpen?: () => void;
+  modelsLoading?: boolean;
+  modelsError?: string;
   model?: string;
   onModelChange?: (v: string) => void;
   efforts?: Option[];
@@ -67,6 +76,7 @@ function Picker({
   disabled,
   shrink = 1,
   iconOnlyWhenNarrow,
+  overlay,
 }: {
   shrink?: number;
   /** In a narrow composer show only the icon (the tooltip names the value). */
@@ -77,13 +87,15 @@ function Picker({
   onChange: (v: string) => void;
   label: string;
   disabled?: boolean;
+  /** Shown instead of a plain menu. */
+  overlay?: React.ReactElement;
 }) {
   const styles = useStyles2(getStyles);
   if (!options.length) {
     return null;
   }
   // Never show a choice that isn't the one in use.
-  const current = options.find((o) => o.value === value) ?? { value: '', label: '…' };
+  const current = options.find((o) => o.value === value) ?? { value: '', label: overlay && value ? value : '…' };
   const menu = (
     <Menu>
       {options.map((o) => {
@@ -106,7 +118,7 @@ function Picker({
     </Menu>
   );
   return (
-    <Dropdown overlay={menu} placement="top-start">
+    <Dropdown overlay={overlay ?? menu} placement="top-start">
       <button
         type="button"
         className={styles.picker}
@@ -187,7 +199,9 @@ export function Composer(props: Props) {
           value={value}
           aria-label="Message the assistant"
           placeholder={
-            disabled ? 'The assistant isn’t set up yet' : (props.placeholder ?? 'Ask about your dashboards and data…')
+            disabled
+              ? (props.disabledText ?? 'The assistant isn’t set up yet')
+              : (props.placeholder ?? 'Ask about your dashboards and data…')
           }
           disabled={disabled}
           onChange={(e) => props.onChange(e.currentTarget.value)}
@@ -235,10 +249,21 @@ export function Composer(props: Props) {
                 icon="ai"
                 label="Model"
                 shrink={4}
-                options={props.models}
+                options={props.models.map((m) => ({ value: m.id, label: m.label || m.id }))}
                 value={props.model}
                 onChange={props.onModelChange}
                 disabled={busy}
+                overlay={
+                  <ModelList
+                    models={props.models}
+                    value={props.model}
+                    defaultModel={props.defaultModel}
+                    onChange={props.onModelChange}
+                    onOpen={props.onModelsOpen}
+                    loading={props.modelsLoading}
+                    error={props.modelsError}
+                  />
+                }
               />
             )}
             {props.efforts && props.efforts.length > 0 && props.onEffortChange && (

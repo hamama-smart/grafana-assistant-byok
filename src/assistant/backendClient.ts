@@ -21,10 +21,16 @@ export interface ModelOption {
   contextLength?: number;
   /** Context size users start with. */
   defaultContext?: number;
+  /** Dollars per million tokens; unset when unknown. */
+  promptPrice?: number;
+  completionPrice?: number;
+  /** One of the admin's recommended models. */
+  recommended?: boolean;
 }
 
 export interface AssistantConfig {
   configured: boolean;
+  /** The recommended models; `fetchModels` has all of them. */
   models: ModelOption[];
   defaultModel: string;
   efforts: string[];
@@ -38,6 +44,14 @@ export async function fetchConfig(): Promise<AssistantConfig> {
     getBackendSrv().fetch<AssistantConfig>({ url: `${BASE}/config`, showErrorAlert: false })
   );
   return { ...res.data, orgRules: parseRules(res.data.orgRules) };
+}
+
+/** Every model the user can pick, the recommended ones first. */
+export async function fetchModels(): Promise<{ models: ModelOption[]; error?: string }> {
+  const res = await lastValueFrom(
+    getBackendSrv().fetch<{ models: ModelOption[]; error?: string }>({ url: `${BASE}/models`, showErrorAlert: false })
+  );
+  return res.data;
 }
 
 export interface CompletionRequest {

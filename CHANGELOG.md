@@ -2,7 +2,8 @@
 
 ## 1.5.0
 
-- **Monthly usage limits.** Admins set a default limit for every user, in US dollars or tokens, and other limits for single users. The configuration page shows what each user used this month; users see their own usage, a notice from 80%, and a clear message at the limit. Counts survive restarts.
+- **Monthly usage limits.** Admins set a default limit in US dollars for every user, and other limits for single users. The configuration page shows what each user used this month; users see their own usage, a notice from 80%, and a clear message at the limit. Counts survive restarts.
+- **Any model.** Users can pick any model their provider offers, from a searchable list that shows prices and context sizes. The models on the configuration page are now recommendations: they come first in the list, and one of them is the default. Before, users could pick only those.
 - **Charts in answers.** The assistant can show a live Grafana chart inside the conversation, with a button that opens its query in Explore.
 - **Answers no longer get lost.**
   - The question is saved when it's sent, and the work after every step. After a reload or a crash the answer shows as interrupted, with **Continue** and **Try again**.

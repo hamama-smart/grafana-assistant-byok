@@ -75,7 +75,7 @@ func TestUpstreamRequest(t *testing.T) {
 	a := newTestApp(t, `{"models":[{"id":"r","reasoning":true},{"id":"plain"}],"defaultEffort":"medium","orgRules":"Use metric units."}`, "k")
 	msgs := []json.RawMessage{json.RawMessage(`{"role":"system","content":"sys"}`), json.RawMessage(`{"role":"user","content":"hi"}`)}
 
-	body, err := a.upstreamRequest(chatRequest{Model: "r", Effort: "high", Messages: msgs, Tools: json.RawMessage(`[{"type":"function"}]`)})
+	body, err := upstream(t, a, chatRequest{Model: "r", Effort: "high", Messages: msgs, Tools: json.RawMessage(`[{"type":"function"}]`)})
 	require.NoError(t, err)
 	assert.Equal(t, "r", body["model"])
 	assert.Equal(t, map[string]any{"effort": "high"}, body["reasoning"])
@@ -85,27 +85,27 @@ func TestUpstreamRequest(t *testing.T) {
 	require.Len(t, messages, 3, "org rules come first, as their own system message")
 	assert.Contains(t, messages[0].(map[string]string)["content"], "Use metric units.")
 
-	body, err = a.upstreamRequest(chatRequest{Model: "r", Effort: "bogus", Messages: msgs})
+	body, err = upstream(t, a, chatRequest{Model: "r", Effort: "bogus", Messages: msgs})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"effort": "medium"}, body["reasoning"], "an invalid effort uses the default")
 	_, hasTools := body["tools"]
 	assert.False(t, hasTools)
 
-	body, err = a.upstreamRequest(chatRequest{Model: "r", Effort: "none", Messages: msgs})
+	body, err = upstream(t, a, chatRequest{Model: "r", Effort: "none", Messages: msgs})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"effort": "none", "exclude": true}, body["reasoning"])
 
-	body, err = a.upstreamRequest(chatRequest{Model: "plain", Effort: "high", Messages: msgs})
+	body, err = upstream(t, a, chatRequest{Model: "plain", Effort: "high", Messages: msgs})
 	require.NoError(t, err)
 	assert.Nil(t, body["reasoning"], "no reasoning for models that don't support it")
 
-	body, err = a.upstreamRequest(chatRequest{Messages: msgs})
+	body, err = upstream(t, a, chatRequest{Messages: msgs})
 	require.NoError(t, err)
 	assert.Equal(t, "r", body["model"], "empty model uses the default")
 
-	_, err = a.upstreamRequest(chatRequest{Model: "not-allowed", Messages: msgs})
-	assert.ErrorContains(t, err, "not allowed")
-	_, err = a.upstreamRequest(chatRequest{Model: "r"})
+	_, ok := a.findModel(context.Background(), "unknown")
+	assert.False(t, ok)
+	_, err = upstream(t, a, chatRequest{Model: "r"})
 	assert.Error(t, err)
 }
 
@@ -189,7 +189,7 @@ func TestChatReportsBrokenStream(t *testing.T) {
 func TestRequestFieldsPerProvider(t *testing.T) {
 	msgs := []json.RawMessage{json.RawMessage(`{"role":"user","content":"x"}`)}
 	a := newTestApp(t, `{"providerUrl":"https://api.openai.com/v1","models":[{"id":"m","reasoning":true}]}`, "k")
-	body, err := a.upstreamRequest(chatRequest{Effort: "high", Messages: msgs})
+	body, err := upstream(t, a, chatRequest{Effort: "high", Messages: msgs})
 	require.NoError(t, err)
 	assert.Equal(t, "high", body["reasoning_effort"])
 	assert.NotContains(t, body, "reasoning")
@@ -197,12 +197,12 @@ func TestRequestFieldsPerProvider(t *testing.T) {
 	assert.Equal(t, map[string]bool{"include_usage": true}, body["stream_options"])
 
 	// OpenAI's reasoning models refuse max_tokens.
-	body, err = a.upstreamRequest(chatRequest{MaxTokens: 50, Messages: msgs})
+	body, err = upstream(t, a, chatRequest{MaxTokens: 50, Messages: msgs})
 	require.NoError(t, err)
 	assert.Equal(t, 50, body["max_completion_tokens"])
 	assert.NotContains(t, body, "max_tokens")
 	b := newTestApp(t, `{"providerUrl":"http://localhost:11434/v1","models":[{"id":"m"}]}`, "k")
-	body, err = b.upstreamRequest(chatRequest{MaxTokens: 50, Messages: msgs})
+	body, err = upstream(t, b, chatRequest{MaxTokens: 50, Messages: msgs})
 	require.NoError(t, err)
 	assert.Equal(t, 50, body["max_tokens"])
 
@@ -223,11 +223,11 @@ func TestModelListFailureIsRetriedSoon(t *testing.T) {
 	var p providerModels
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	assert.Empty(t, p.contextLengths(cancelled, provider.Client(), provider.URL, ""))
+	assert.Empty(t, p.get(cancelled, provider.Client(), provider.URL, "").all)
 	assert.Less(t, time.Until(p.next), 2*time.Minute)
 	fail = false
 	p.next = time.Time{}
-	assert.Equal(t, 200000, p.contextLengths(cancelled, provider.Client(), provider.URL, "")["m"], "a closed page doesn't cancel the lookup")
+	assert.Equal(t, 200000, p.get(cancelled, provider.Client(), provider.URL, "").byID["m"].ContextLength, "a closed page doesn't cancel the lookup")
 }
 
 func TestSDKEndpoints(t *testing.T) {
@@ -274,7 +274,7 @@ func TestOrgRules(t *testing.T) {
 	assert.Equal(t, "rule-2", r[2].ID)
 
 	a := newTestApp(t, `{"models":[{"id":"m"}],"orgRules":[{"id":"a","text":"Off","enabled":false}]}`, "k")
-	body, err := a.upstreamRequest(chatRequest{Model: "m", Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"hi"}`)}})
+	body, err := upstream(t, a, chatRequest{Model: "m", Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"hi"}`)}})
 	require.NoError(t, err)
 	assert.Len(t, body["messages"].([]any), 1, "no system message when every rule is off")
 }
@@ -355,4 +355,52 @@ func TestProviderCheck(t *testing.T) {
 	defer other.Close()
 	rec = call(t, a, http.MethodPost, "/provider/check", `{"url":"`+other.URL+`"}`, admin)
 	assert.Contains(t, rec.Body.String(), "modelsError")
+}
+
+// upstream builds the provider request for one of the test's models.
+func upstream(t *testing.T, a *App, req chatRequest) (map[string]any, error) {
+	t.Helper()
+	m, ok := a.findModel(context.Background(), req.Model)
+	require.True(t, ok)
+	return a.upstreamRequest(m, req)
+}
+
+func TestUsersCanPickAnyModel(t *testing.T) {
+	var sent map[string]any
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			_, _ = io.WriteString(w, `{"data":[
+				{"id":"z/new","name":"New","context_length":200000,"supported_parameters":["tools","reasoning"],"architecture":{"input_modalities":["text","image"]},"pricing":{"prompt":"0.000003","completion":"0.000015"}},
+				{"id":"a/no-tools","supported_parameters":["temperature"]},
+				{"id":"text-embedding-3-small"},
+				{"id":"rec","context_length":1000}]}`)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer provider.Close()
+	a := newTestApp(t, `{"providerUrl":"`+provider.URL+`","models":[{"id":"rec","label":"Ours"}]}`, "k")
+	viewer := &backend.User{Login: "v", Role: "Viewer"}
+	var res struct{ Models []modelInfo }
+	require.NoError(t, json.Unmarshal(call(t, a, http.MethodGet, "/models", "", viewer).Body.Bytes(), &res))
+	require.Len(t, res.Models, 2, "models the assistant can't use are left out")
+	assert.Equal(t, "Ours", res.Models[0].Label)
+	assert.True(t, res.Models[0].Recommended)
+	m := res.Models[1]
+	assert.Equal(t, "New", m.Label)
+	assert.False(t, m.Recommended)
+	assert.True(t, m.Vision)
+	assert.Equal(t, []int{200000, defaultContextCap}, []int{m.ContextLength, m.DefaultContext})
+	assert.Equal(t, []float64{3, 15}, []float64{*m.PromptPrice, *m.CompletionPrice})
+
+	ask := func(model string) int {
+		return call(t, a, http.MethodPost, "/chat/completions", `{"model":"`+model+`","effort":"high","messages":[{"role":"user","content":"x"}]}`, viewer).Code
+	}
+	assert.Equal(t, 200, ask("z/new"))
+	assert.Equal(t, "z/new", sent["model"])
+	assert.Equal(t, "high", sent["reasoning_effort"])
+	assert.Equal(t, 400, ask("a/no-tools"))
+	assert.Equal(t, 400, ask("made-up"))
+	assert.Equal(t, http.StatusForbidden, call(t, a, http.MethodGet, "/models", "", nil).Code)
 }

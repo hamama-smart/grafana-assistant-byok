@@ -76,6 +76,10 @@ http.createServer(async (req, res) => {
     res.end(JSON.stringify({ data: [
       { id: 'mock/fast', name: 'Mock Fast', context_length: 128000, supported_parameters: ['tools', 'reasoning'], architecture: { input_modalities: ['text', 'image'] } },
       { id: 'mock/small', name: 'Mock Small', context_length: 32000, supported_parameters: ['tools'], architecture: { input_modalities: ['text'] } },
+      { id: 'mock/large', name: 'Mock Large', context_length: 1000000, supported_parameters: ['tools', 'reasoning'], architecture: { input_modalities: ['text', 'image'] }, pricing: { prompt: '0.000003', completion: '0.000015' } },
+      { id: 'mock/free', name: 'Mock Free', context_length: 64000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' } },
+      { id: 'mock/no-tools', name: 'Mock Without Tools', supported_parameters: ['temperature'] },
+      ...Array.from({ length: 120 }, (_, i) => ({ id: `vendor/model-${i}`, name: `Vendor Model ${i}`, context_length: 32000, supported_parameters: ['tools'], pricing: { prompt: '0.0000002', completion: '0.0000008' } })),
     ] }));
     return;
   }

@@ -8,7 +8,13 @@ import { mcp } from '@grafana/llm';
 import { useMcpClient } from '../../assistant/mcpClient';
 import { config, getBackendSrv, isAppPluginInstalled, locationService, usePluginUserStorage } from '@grafana/runtime';
 import type { AgentDeps } from '../../assistant/agent';
-import { AssistantConfig, ModelOption, fetchConfig, streamCompletion } from '../../assistant/backendClient';
+import {
+  AssistantConfig,
+  ModelOption,
+  fetchConfig,
+  fetchModels,
+  streamCompletion,
+} from '../../assistant/backendClient';
 import {
   COMPACT_AT,
   KEEP_RECENT,
@@ -122,11 +128,32 @@ function loadConfig(): Promise<AssistantConfig> {
   return configPromise;
 }
 
+type Catalog = Awaited<ReturnType<typeof fetchModels>>;
+let catalogPromise: Promise<Catalog> | null = null;
+let catalogAt = 0;
+/** All the models users can pick. Only read when needed: there can be hundreds. */
+function loadCatalog(): Promise<Catalog> {
+  if (!catalogPromise || Date.now() - catalogAt > CONFIG_TTL_MS) {
+    catalogAt = Date.now();
+    const mine = fetchModels()
+      .catch((): Catalog => ({ models: [], error: 'The other models can’t be listed right now.' }))
+      .then((c) => {
+        if (c.error && catalogPromise === mine) {
+          catalogPromise = null;
+        }
+        return c;
+      });
+    catalogPromise = mine;
+  }
+  return catalogPromise;
+}
+
 const titleCache = new Map<string, Promise<{ title?: string; panels: Map<string, string> }>>();
 
 /** Clears the per-tab caches (for tests, and after an admin changes settings). */
 export function resetAssistantCaches() {
   configPromise = null;
+  catalogPromise = null;
   datasourcesCache = null;
   appsPromise = null;
   titleCache.clear();
@@ -302,7 +329,18 @@ export function useAssistant(opts: { trackPage: boolean }) {
   const questions = useQuestions();
   const components = usePageComponents();
   const extensions = useAssistantExtensions();
-  const [assistantConfig, setAssistantConfig] = useState<AssistantConfig | null>(null);
+  const [savedConfig, setSavedConfig] = useState<AssistantConfig | null>(null);
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  /** The configuration, with every model known so far. */
+  const assistantConfig = useMemo<AssistantConfig | null>(() => {
+    if (!savedConfig) {
+      return null;
+    }
+    const recommended = savedConfig.models.map((m) => ({ ...m, recommended: true }));
+    const ids = new Set(recommended.map((m) => m.id));
+    return { ...savedConfig, models: [...recommended, ...(catalog?.models ?? []).filter((m) => !ids.has(m.id))] };
+  }, [savedConfig, catalog]);
+  const loadModels = useCallback(() => void loadCatalog().then(setCatalog), []);
   const [health, setHealth] = useState<Health>({ state: 'loading' });
   const [userRules, setUserRules] = useState<Rule[]>([]);
   const prefsLoaded = useRef(false);
@@ -312,6 +350,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
   /** Reads the configuration again (after an error, or when an admin changed it). */
   const reload = useCallback(() => {
     resetAssistantCaches();
+    setCatalog(null);
     setReloads((n) => n + 1);
   }, []);
 
@@ -322,7 +361,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
         if (cancelled) {
           return;
         }
-        setAssistantConfig(c);
+        setSavedConfig(c);
         setHealth(
           c.configured
             ? { state: 'ok' }
@@ -342,20 +381,23 @@ export function useAssistant(opts: { trackPage: boolean }) {
     };
   }, [reloads]);
 
-  // The saved choice may be a model or effort the admin has removed since.
+  // The saved choice may be a model that isn't a recommended one, or that is gone.
   const { model: chosenModel, effort: chosenEffort } = state;
   useEffect(() => {
     if (!assistantConfig) {
       return;
     }
-    if (!assistantConfig.models.some((m) => m.id === chosenModel)) {
+    const known = assistantConfig.models.some((m) => m.id === chosenModel);
+    if (!known && chosenModel && !catalog) {
+      loadModels();
+    } else if (!known) {
       store.setModel(assistantConfig.defaultModel);
       store.setContextSize(prefsRef.current.contextSizes?.[assistantConfig.defaultModel]);
     }
     if (!chosenEffort || !assistantConfig.efforts.includes(chosenEffort)) {
       store.setEffort(assistantConfig.defaultEffort);
     }
-  }, [assistantConfig, chosenModel, chosenEffort, store]);
+  }, [assistantConfig, catalog, loadModels, chosenModel, chosenEffort, store]);
 
   // Per-user rules and model/effort preferences (Grafana user storage).
   useEffect(() => {
@@ -739,6 +781,9 @@ export function useAssistant(opts: { trackPage: boolean }) {
     userRules,
     saveUserRules,
     setModel,
+    loadModels,
+    modelsLoading: !catalog,
+    modelsError: catalog?.error,
     setEffort,
     setContextSize,
     contextInfo,

@@ -44,16 +44,16 @@ What's implemented, and what only exists in Grafana Cloud, is listed in [`docs/c
 - Call functions that other plugins expose to the Assistant.
 
 **Choices for users**
-- Pick a model, a mode (assistant, dashboarding, investigation), and reasoning effort (off, low, medium, high).
+- Pick any model the provider offers, from a searchable list with prices. Pick a mode (assistant, dashboarding, investigation), and reasoning effort (off, low, medium, high).
 - Pick a context size. A context meter shows what fills the context (instructions, rules, tools, conversation, tool results); long conversations are trimmed to fit.
 - Keep a list of personal rules, each of which can be turned off.
 
 **Admin controls**
 - Provider URL and key. The key is stored encrypted and never sent to browsers.
-- The models users can pick: which of them accept reasoning effort and images, their context window (read from the provider if empty), and the default context size.
+- Recommended models, shown first in the picker: which of them accept reasoning effort and images, their context window (read from the provider if empty), and the default context size.
 - Default model and reasoning effort.
 - A list of organization rules added to every conversation, e.g. what your data means.
-- Monthly usage limits in US dollars or tokens: a default for everyone, and other limits (or none) for single users. The page also shows what each user used this month.
+- Monthly usage limits in US dollars: a default for everyone, and other limits (or none) for single users. The page also shows what each user used this month.
 
 **Language**
 - Replies in the language of the user's message.
@@ -87,7 +87,7 @@ GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
 
 - Limits are set under **Usage limits** on the plugin's Configuration page. Users see their own usage in the chat under **Rules and usage**, and a notice from 80% of their limit.
 - The plugin's backend checks the limit before every request to the provider, so side-panel chats, inline AI and direct API calls all count. An answer that has started is finished, so the last one can go a little over.
-- Costs come from the provider's own report (OpenRouter sends one), else from its price list. With a provider that has neither, limit by tokens.
+- Costs come from the provider's own report (OpenRouter sends one), else from its price list. For a provider that has neither, such as OpenAI's own API, enter the prices of your recommended models. Users with a limit can't use a model nobody knows the price of.
 - Counts are kept in Grafana's database, which needs the managed service accounts set up above (`GF_AUTH_MANAGED_SERVICE_ACCOUNTS_ENABLED` and the `externalServiceAccounts` toggle). Without them, counts start over when Grafana restarts, and the page says so.
 - Months start at midnight UTC. A limit follows the user when they change their login.
 

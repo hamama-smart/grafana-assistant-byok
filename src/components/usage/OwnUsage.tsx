@@ -3,7 +3,7 @@ import { css, cx } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
 import { Button, Icon, Text, useStyles2 } from '@grafana/ui';
 import { formatTokens } from '../../assistant/budget';
-import { OwnUsage, fetchOwnUsage, formatAmount, percentUsed, resetDay } from '../../assistant/usage';
+import { OwnUsage, fetchOwnUsage, formatDollars, percentUsed, resetDay } from '../../assistant/usage';
 import { NEAR_LIMIT, UsageBar } from './UsageBar';
 
 /** The user's usage this month, read again after every answer. */
@@ -45,7 +45,7 @@ export function UsageNotice({ usage, onCheck }: { usage: OwnUsage | null; onChec
   if (!usage || usage.limit === null) {
     return null;
   }
-  const { limit, used, unit, resetsAt } = usage;
+  const { limit, used, resetsAt } = usage;
   const reached = limitReached(usage);
   const percent = percentUsed(used, limit);
   if (!reached && percent < NEAR_LIMIT) {
@@ -55,8 +55,8 @@ export function UsageNotice({ usage, onCheck }: { usage: OwnUsage | null; onChec
     limit === 0
       ? 'Your Grafana admin hasn’t given you access to the assistant.'
       : reached
-        ? `You’ve reached your monthly limit (${formatAmount(limit, unit)}). It starts over on ${resetDay(resetsAt)}; a Grafana admin can raise it.`
-        : `You’ve used ${percent}% of your monthly limit (${formatAmount(limit, unit)}). It starts over on ${resetDay(resetsAt)}.`;
+        ? `You’ve reached your monthly limit (${formatDollars(limit)}). It starts over on ${resetDay(resetsAt)}; a Grafana admin can raise it.`
+        : `You’ve used ${percent}% of your monthly limit (${formatDollars(limit)}). It starts over on ${resetDay(resetsAt)}.`;
   return (
     <div className={cx(styles.notice, reached && styles.reached)} role="status">
       <Icon name={reached ? 'exclamation-circle' : 'info-circle'} />
@@ -72,16 +72,12 @@ export function UsageNotice({ usage, onCheck }: { usage: OwnUsage | null; onChec
 
 /** In the settings: what the user used this month. */
 export function UsageSummary({ usage }: { usage: OwnUsage }) {
-  const { limit, used, unit, resetsAt, usage: total } = usage;
-  const other =
-    unit === 'usd' ? `${formatTokens(total.tokens)} tokens` : total.cost > 0 && formatAmount(total.cost, 'usd');
+  const { limit, used, resetsAt, usage: total } = usage;
   return (
     <>
       <Text>
-        {limit
-          ? `${unit === 'usd' ? formatAmount(used, unit) : formatTokens(used)} of ${formatAmount(limit, unit)}`
-          : formatAmount(used, unit)}
-        {other && ` · ${other}`}
+        {limit ? `${formatDollars(used)} of ${formatDollars(limit)}` : formatDollars(used)} ·{' '}
+        {formatTokens(total.tokens)} tokens
       </Text>
       {limit ? <UsageBar used={used} limit={limit} label="Monthly limit used" /> : null}
       <Text color="secondary" variant="bodySmall">

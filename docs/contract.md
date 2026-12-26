@@ -68,10 +68,10 @@ Events `open-extension-sidebar` / `toggle-extension-sidebar` / `close-extension-
 | Setting | Where | Who |
 |---|---|---|
 | Provider URL + API key (any OpenAI-compatible API; key stored encrypted, never sent to browsers) | plugin Configuration page | admins |
-| Models users can pick (ID, label, supports reasoning), default model, default reasoning effort | plugin Configuration page | admins |
+| Recommended models (ID, label, supports reasoning, price if the provider doesn't list it), default model, default reasoning effort. Users can pick any other model the provider offers | plugin Configuration page | admins |
 | Organization rules: a list, each can be turned off (added to every conversation) | Configuration page, or the chat's settings view | admins |
 | Which models accept images (enables `look_at_dashboard`, screenshots taken in the browser) | Configuration page | admins |
-| Monthly usage limits, in US dollars or tokens: a default for everyone and limits per user | Configuration page | admins |
+| Monthly usage limits in US dollars: a default for everyone and limits per user | Configuration page | admins |
 | Personal rules: a list, each can be turned off | chat's settings view (Grafana user storage) | each user |
 | Model, mode and reasoning effort (off / low / medium / high) per conversation | composer | each user |
 
@@ -83,7 +83,8 @@ Events `open-extension-sidebar` / `toggle-extension-sidebar` / `close-extension-
 | `api/v1/settings/terms` | SDK terms | ✅ accepted |
 | `api/events/chats/{chatId}` | SDK chat events | 🟡 accepted, not stored |
 | `api/v2/investigations`, `api/v1/durable-agents`, grots, lens | investigations, durable agents | ⛔ Cloud backend; answer `501` so callers degrade |
-| *(ours)* `chat/completions` (stream), `config` | our UI, inline assistant | ✅ provider proxy with admin-allowed models, reasoning effort, org rules; `402` with `code: "usage_limit"` when the user's monthly limit is reached |
+| *(ours)* `chat/completions` (stream), `config` | our UI, inline assistant | ✅ provider proxy with reasoning effort and org rules; `config.models` are the recommended models; `402` with `code: "usage_limit"` when the user's monthly limit is reached |
+| *(ours)* `models` | our model picker | ✅ every model the user can pick: recommended ones first, then the provider's others that support tools |
 | *(ours)* `usage`, `usage/all` (admins) | our UI | ✅ the user's own, and everyone's, usage this month |
 
 ## Not replaceable (Grafana Cloud backend features)

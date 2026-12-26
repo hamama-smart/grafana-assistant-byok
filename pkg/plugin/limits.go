@@ -2,20 +2,11 @@ package plugin
 
 import (
 	"fmt"
-	"strconv"
 	"time"
 )
 
-// Units a monthly limit can be set in.
-const (
-	unitUSD    = "usd"
-	unitTokens = "tokens"
-)
-
-// Limits are the monthly usage limits set by the admin.
+// Limits are the monthly usage limits set by the admin, in dollars.
 type Limits struct {
-	// Unit is "usd" (default) or "tokens".
-	Unit string `json:"unit"`
 	// Default applies to everyone without a limit of their own; nil = no limit.
 	Default *float64 `json:"default"`
 	// Users have a limit of their own.
@@ -30,13 +21,6 @@ type UserLimit struct {
 	Login string `json:"login"`
 	// Limit is nil for no limit; 0 keeps the user from using the assistant.
 	Limit *float64 `json:"limit"`
-}
-
-func (l Limits) unit() string {
-	if l.Unit == unitTokens {
-		return unitTokens
-	}
-	return unitUSD
 }
 
 // forUser returns the user's monthly limit, nil for none.
@@ -82,13 +66,6 @@ func (u Usage) minus(d Usage) Usage {
 
 func (u Usage) empty() bool { return u.Requests == 0 && u.Tokens == 0 && u.Cost < 1e-12 }
 
-func (u Usage) in(unit string) float64 {
-	if unit == unitTokens {
-		return float64(u.Tokens)
-	}
-	return u.Cost
-}
-
 func monthOf(t time.Time) string { return t.UTC().Format("2006-01") }
 
 // nextMonth is when the limits start over.
@@ -97,22 +74,11 @@ func nextMonth(t time.Time) time.Time {
 	return time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC)
 }
 
-func formatAmount(v float64, unit string) string {
-	if unit == unitUSD {
-		return fmt.Sprintf("$%.2f", v)
-	}
-	s := strconv.FormatInt(int64(v), 10)
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
-	}
-	return s + " tokens"
-}
-
 // limitMessage tells the user that their limit is reached.
-func limitMessage(limit float64, unit string, now time.Time) string {
+func limitMessage(limit float64, now time.Time) string {
 	if limit <= 0 {
 		return "Your Grafana admin hasn't given you access to the assistant."
 	}
-	return fmt.Sprintf("You've reached your monthly limit for the assistant (%s). It starts over on %s. A Grafana admin can raise it.",
-		formatAmount(limit, unit), nextMonth(now).Format("January 2"))
+	return fmt.Sprintf("You've reached your monthly limit for the assistant ($%.2f). It starts over on %s. A Grafana admin can raise it.",
+		limit, nextMonth(now).Format("January 2"))
 }

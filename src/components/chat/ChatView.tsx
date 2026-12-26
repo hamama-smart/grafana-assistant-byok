@@ -209,7 +209,6 @@ export function ChatView({ variant, request, presentation }: Props) {
     ],
     [a.extensions.modes]
   );
-  const models: Option[] = (a.config?.models ?? []).map((m) => ({ value: m.id, label: m.label || m.id }));
   const modelInfo = a.config?.models.find((m) => m.id === state.model);
   const efforts: Option[] = modelInfo?.reasoning
     ? (a.config?.efforts ?? []).map((e) => ({
@@ -351,6 +350,7 @@ export function ChatView({ variant, request, presentation }: Props) {
         onStop={() => store.stop()}
         busy={busy}
         disabled={health.state === 'error' || (blocked && !busy)}
+        disabledText={health.state !== 'error' && blocked ? 'You can’t send messages right now' : undefined}
         waiting={!ready}
         editing={editing}
         onCancelEdit={() => store.cancelEdit()}
@@ -359,7 +359,11 @@ export function ChatView({ variant, request, presentation }: Props) {
         modes={modes}
         mode={state.mode}
         onModeChange={(m) => store.setMode(m)}
-        models={models}
+        models={a.config?.models}
+        defaultModel={a.config?.defaultModel}
+        onModelsOpen={a.loadModels}
+        modelsLoading={a.modelsLoading}
+        modelsError={a.modelsError}
         model={state.model}
         onModelChange={a.setModel}
         efforts={efforts}

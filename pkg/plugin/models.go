@@ -1,11 +1,14 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -23,30 +26,34 @@ const (
 	providerModelsRetry = time.Minute
 )
 
-// providerModels caches the provider's model list (OpenAI-compatible
-// GET /models; OpenRouter includes context_length) to fill in context sizes
-// the admin didn't set.
+// modelList is what the provider offers.
+type modelList struct {
+	all  []providerModel
+	byID map[string]providerModel
+}
+
+// providerModels caches the provider's model list (OpenAI-compatible GET
+// /models; OpenRouter adds context sizes, prices and abilities).
 type providerModels struct {
 	// fetching is held while asking the provider, mu only to read or replace the result.
 	fetching sync.Mutex
 	mu       sync.Mutex
 	next     time.Time
-	lengths  map[string]int
-	prices   map[string]price
+	list     modelList
 }
 
 // known returns what the provider said last, and whether it's time to ask again.
-func (p *providerModels) known() (lengths map[string]int, prices map[string]price, due bool) {
+func (p *providerModels) known() (list modelList, due bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.lengths, p.prices, !time.Now().Before(p.next)
+	return p.list, !time.Now().Before(p.next)
 }
 
-func (p *providerModels) get(ctx context.Context, client *http.Client, baseURL, apiKey string) (map[string]int, map[string]price) {
+func (p *providerModels) get(ctx context.Context, client *http.Client, baseURL, apiKey string) modelList {
 	p.fetching.Lock()
 	defer p.fetching.Unlock()
-	if lengths, prices, due := p.known(); !due {
-		return lengths, prices
+	if list, due := p.known(); !due {
+		return list
 	}
 	// The result is for everyone: one user closing the page must not cancel it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -57,50 +64,83 @@ func (p *providerModels) get(ctx context.Context, client *http.Client, baseURL, 
 	if err != nil {
 		// Keep what is known and ask again soon.
 		p.next = time.Now().Add(providerModelsRetry)
-		return p.lengths, p.prices
+		return p.list
 	}
-	p.lengths, p.prices = map[string]int{}, map[string]price{}
+	p.list = modelList{all: models, byID: make(map[string]providerModel, len(models))}
 	for _, m := range models {
-		if m.ContextLength > 0 {
-			p.lengths[m.ID] = m.ContextLength
-		}
-		if m.price != (price{}) {
-			p.prices[m.ID] = m.price
-		}
+		p.list.byID[m.ID] = m
 	}
 	p.next = time.Now().Add(providerModelsCacheTTL)
-	return p.lengths, p.prices
+	return p.list
 }
 
-func (p *providerModels) contextLengths(ctx context.Context, client *http.Client, baseURL, apiKey string) map[string]int {
-	lengths, _ := p.get(ctx, client, baseURL, apiKey)
-	return lengths
-}
-
-// modelInfo is a model as the UI gets it: admin settings with context sizes resolved.
+// modelInfo is a model as the UI gets it, with context sizes and price resolved.
 type modelInfo struct {
 	Model
 	ContextLength  int `json:"contextLength"`
 	DefaultContext int `json:"defaultContext"`
+	// Dollars per million tokens; absent when unknown.
+	PromptPrice     *float64 `json:"promptPrice,omitempty"`
+	CompletionPrice *float64 `json:"completionPrice,omitempty"`
+	// Recommended models are the ones the admin listed.
+	Recommended bool `json:"recommended"`
 }
 
-func resolveModels(models []Model, detected map[string]int) []modelInfo {
-	out := make([]modelInfo, 0, len(models))
-	for _, m := range models {
-		length := m.ContextLength
-		if length <= 0 {
-			length = detected[m.ID]
-		}
-		if length <= 0 {
-			length = fallbackContextLength
-		}
-		def := m.DefaultContext
-		if def <= 0 {
-			def = min(length, defaultContextCap)
-		}
-		out = append(out, modelInfo{Model: m, ContextLength: length, DefaultContext: min(def, length)})
+func (l modelList) info(m Model) modelInfo {
+	length := m.ContextLength
+	if length <= 0 {
+		length = l.byID[m.ID].ContextLength
+	}
+	if length <= 0 {
+		length = fallbackContextLength
+	}
+	def := m.DefaultContext
+	if def <= 0 {
+		def = min(length, defaultContextCap)
+	}
+	out := modelInfo{Model: m, ContextLength: length, DefaultContext: min(def, length)}
+	if p := l.price(m); p.known {
+		prompt, completion := roundPrice(p.prompt*1e6), roundPrice(p.completion*1e6)
+		out.PromptPrice, out.CompletionPrice = &prompt, &completion
 	}
 	return out
+}
+
+func (l modelList) recommended(models []Model) []modelInfo {
+	out := make([]modelInfo, 0, len(models))
+	for _, m := range models {
+		info := l.info(m)
+		info.Recommended = true
+		out = append(out, info)
+	}
+	return out
+}
+
+// price is the admin's price of a model, else the provider's.
+func (l modelList) price(m Model) price {
+	if m.PromptPrice != nil && m.CompletionPrice != nil {
+		return price{prompt: *m.PromptPrice / 1e6, completion: *m.CompletionPrice / 1e6, known: true}
+	}
+	return l.byID[m.ID].price
+}
+
+// roundPrice hides float error (0.21999999999999997).
+func roundPrice(f float64) float64 { return math.Round(f*1e4) / 1e4 }
+
+// notForChat matches models of OpenAI-like lists that can't hold a conversation.
+// Those lists have nothing but IDs.
+var notForChat = regexp.MustCompile(`(?i)embed|whisper|tts|dall-e|moderation|transcribe|realtime|audio|image|sora|rerank|babbage|davinci`)
+
+// usable reports whether the assistant can work with the model: it needs tools.
+func (m providerModel) usable() bool {
+	if len(m.parameters) > 0 {
+		return slices.Contains(m.parameters, "tools")
+	}
+	return !notForChat.MatchString(m.ID)
+}
+
+func (m providerModel) model() Model {
+	return Model{ID: m.ID, Label: cmp.Or(m.Name, m.ID), Reasoning: m.Reasoning, Vision: m.Vision}
 }
 
 // providerModel is a model the provider offers, as the configuration page shows it.
@@ -114,6 +154,7 @@ type providerModel struct {
 	PromptPrice     string `json:"promptPrice,omitempty"`
 	CompletionPrice string `json:"completionPrice,omitempty"`
 	price           price
+	parameters      []string
 }
 
 // listProviderModels reads the provider's model list (OpenAI-compatible GET /models,
@@ -171,20 +212,22 @@ func listProviderModels(ctx context.Context, client *http.Client, baseURL, apiKe
 			Reasoning:       slices.Contains(m.SupportedParameters, "reasoning"),
 			PromptPrice:     perMillion(m.Pricing.Prompt),
 			CompletionPrice: perMillion(m.Pricing.Completion),
-			price:           price{prompt: dollars(m.Pricing.Prompt), completion: dollars(m.Pricing.Completion)},
+			price:           listPrice(m.Pricing.Prompt, m.Pricing.Completion),
+			parameters:      m.SupportedParameters,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
-// dollars reads a price; unknown or variable ones (-1) count as 0.
-func dollars(s string) float64 {
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || f < 0 {
-		return 0
+// listPrice reads the prices per token; missing or variable ones (-1) are unknown.
+func listPrice(prompt, completion string) price {
+	in, err1 := strconv.ParseFloat(prompt, 64)
+	out, err2 := strconv.ParseFloat(completion, 64)
+	if err1 != nil || err2 != nil || in < 0 || out < 0 {
+		return price{}
 	}
-	return f
+	return price{prompt: in, completion: out, known: true}
 }
 
 // perMillion turns a per-token price ("0.00000022") into USD per million tokens ("0.22").
@@ -193,9 +236,7 @@ func perMillion(perToken string) string {
 	if err != nil || f < 0 {
 		return ""
 	}
-	// Rounded to 4 decimals, so float error doesn't show (0.21999999999999997).
-	s := strconv.FormatFloat(f*1e6, 'f', 4, 64)
-	return strings.TrimSuffix(strings.TrimRight(s, "0"), ".")
+	return strconv.FormatFloat(roundPrice(f*1e6), 'f', -1, 64)
 }
 
 // providerMessage is the error message in a provider's error body, or the body itself.

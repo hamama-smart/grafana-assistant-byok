@@ -7,6 +7,7 @@ import { ChatView } from './ChatView';
 import { resetAssistantCaches } from './useAssistant';
 
 const fetchConfig = jest.fn();
+const fetchModels = jest.fn();
 const streamCompletion = jest.fn();
 const listTools = jest.fn();
 const callTool = jest.fn();
@@ -14,6 +15,7 @@ const userStorage = { getItem: jest.fn(async () => null), setItem: jest.fn(async
 
 jest.mock('../../assistant/backendClient', () => ({
   fetchConfig: () => fetchConfig(),
+  fetchModels: () => fetchModels(),
   streamCompletion: (...args: unknown[]) => streamCompletion(...args),
 }));
 
@@ -73,6 +75,7 @@ describe('ChatView', () => {
     resetChatStore();
     resetAssistantCaches();
     fetchConfig.mockResolvedValue(config);
+    fetchModels.mockResolvedValue({ models: [{ id: 'any/other', label: 'Any Other', contextLength: 1000000 }] });
     listTools.mockResolvedValue([{ name: 'query_sql' }, { name: 'query_prometheus' }]);
   });
 
@@ -80,6 +83,30 @@ describe('ChatView', () => {
     render(<ChatView variant="page" />);
     expect(await screen.findByText('Hi Alice, how can I help?')).toBeInTheDocument();
     expect(screen.getByText('Why is this panel empty?')).toBeInTheDocument();
+  });
+
+  it('uses a model beyond the recommended ones, and remembers it', async () => {
+    streamCompletion.mockResolvedValue({ content: 'Hi', reasoning: '', toolCalls: [], finishReason: 'stop' });
+    render(<ChatView variant="page" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Model: Model One' }));
+    fireEvent.click(await screen.findByText('Any Other'));
+    expect(await screen.findByRole('button', { name: 'Model: Any Other' })).toBeInTheDocument();
+    expect(userStorage.setItem).toHaveBeenCalledWith('preferences', expect.stringContaining('"model":"any/other"'));
+    fireEvent.change(screen.getByTestId(testIds.chat.input), { target: { value: 'hello' } });
+    fireEvent.click(screen.getByTestId(testIds.chat.send));
+    await waitFor(() => expect(streamCompletion).toHaveBeenCalled());
+    expect(streamCompletion.mock.calls[0][0].model).toBe('any/other');
+  });
+
+  it.each([
+    ['any/other', 'Any Other'],
+    ['gone/model', 'Model One'],
+  ])('starts with the remembered model %s, if it still exists', async (saved, shown) => {
+    userStorage.getItem.mockImplementation((async (k: string) =>
+      k === 'preferences' ? JSON.stringify({ model: saved }) : null) as never);
+    render(<ChatView variant="page" />);
+    expect(await screen.findByRole('button', { name: `Model: ${shown}` })).toBeInTheDocument();
+    userStorage.getItem.mockImplementation(async () => null);
   });
 
   it('answers with thinking, tools, the chosen model and usage', async () => {

@@ -76,6 +76,19 @@ describe('configuration page', () => {
     expect(settings().jsonData.models).toEqual([{ id: 'two', label: 'Two', reasoning: false, contextLength: 131072 }]);
   });
 
+  it('asks for the price of models the provider lists without one', async () => {
+    post.mockResolvedValue({ models: [{ id: 'one', vision: false, reasoning: false }] });
+    await show([{ id: 'one', label: 'One', reasoning: false }]);
+    type(await screen.findByLabelText('Input price of One'), '0.25');
+    save();
+    await screen.findByText(/both prices of One/);
+    expect(settings()).toBeUndefined();
+    type(screen.getByLabelText('Output price of One'), '1');
+    save();
+    await screen.findByText('Saved');
+    expect(settings().jsonData.models[0]).toMatchObject({ promptPrice: 0.25, completionPrice: 1 });
+  });
+
   it('does not save an unreadable context size', async () => {
     await show();
     type(contexts()[0], 'lots');

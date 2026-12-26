@@ -219,11 +219,11 @@ func (t *usageTracker) sum(u userID) Usage {
 // begin checks the limit and reserves an estimate while a request is
 // answered, so requests sent side by side can't all slip under the limit.
 // `end` takes the real usage.
-func (t *usageTracker) begin(ctx context.Context, u userID, limit *float64, unit string, estimate Usage) (end func(Usage), ok bool) {
+func (t *usageTracker) begin(ctx context.Context, u userID, limit *float64, estimate Usage) (end func(Usage), ok bool) {
 	t.refresh(ctx)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if limit != nil && t.sum(u).plus(t.running[u.key()]).in(unit) >= *limit {
+	if limit != nil && t.sum(u).plus(t.running[u.key()]).Cost >= *limit {
 		return nil, false
 	}
 	key := u.key()
@@ -342,7 +342,6 @@ func (a *App) handleOwnUsage(w http.ResponseWriter, r *http.Request) {
 // usageStatus is what a user sees about their own usage.
 type usageStatus struct {
 	Month    string    `json:"month"`
-	Unit     string    `json:"unit"`
 	Limit    *float64  `json:"limit"`
 	Used     float64   `json:"used"`
 	Usage    Usage     `json:"usage"`
@@ -352,7 +351,7 @@ type usageStatus struct {
 func (a *App) ownUsage(ctx context.Context) usageStatus {
 	now := time.Now()
 	l := a.settings.Limits
-	out := usageStatus{Month: monthOf(now), Unit: l.unit(), ResetsAt: nextMonth(now)}
+	out := usageStatus{Month: monthOf(now), ResetsAt: nextMonth(now)}
 	user := backend.UserFromContext(ctx)
 	if user == nil || user.Login == "" {
 		return out
@@ -360,7 +359,7 @@ func (a *App) ownUsage(ctx context.Context) usageStatus {
 	t := trackerFor(ctx)
 	id := t.identify(ctx, user.Login)
 	out.Usage = t.used(ctx, id)
-	out.Limit, out.Used = l.forUser(id), out.Usage.in(l.unit())
+	out.Limit, out.Used = l.forUser(id), out.Usage.Cost
 	return out
 }
 
@@ -372,11 +371,11 @@ func (a *App) handleAllUsage(w http.ResponseWriter, r *http.Request) {
 	users, notSaved := trackerFor(r.Context()).all(r.Context())
 	now := time.Now()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"month":     monthOf(now),
-		"resetsAt":  nextMonth(now),
-		"users":     users,
-		"notSaved":  notSaved,
-		"costKnown": a.costKnown(r.Context()),
+		"month":    monthOf(now),
+		"resetsAt": nextMonth(now),
+		"users":    users,
+		"notSaved": notSaved,
+		"unpriced": a.unpriced(r.Context()),
 	})
 }
 

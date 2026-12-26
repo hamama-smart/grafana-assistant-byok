@@ -26,7 +26,7 @@ describe('usage limits', () => {
     usage = {
       resetsAt: '2027-01-01T00:00:00Z',
       notSaved: '',
-      costKnown: true,
+      unpriced: [],
       users: [
         { uid: 'u1', login: 'ann', cost: 4.5, tokens: 90000, requests: 12 },
         { uid: 'u2', login: 'bob-renamed', cost: 0.2, tokens: 4000, requests: 2 },
@@ -56,7 +56,6 @@ describe('usage limits', () => {
         providerUrl: 'https://x',
         orgRules: ['r'],
         limits: {
-          unit: 'usd',
           default: 5,
           users: [
             { uid: 'u1', login: 'ann', limit: 20 },
@@ -69,14 +68,14 @@ describe('usage limits', () => {
   });
 
   it('shows a renamed user once, with their limit, and can put them back on the default', async () => {
-    await show({ unit: 'usd', default: 5, users: [{ uid: 'u2', login: 'bob', limit: 1 }] });
+    await show({ default: 5, users: [{ uid: 'u2', login: 'bob', limit: 1 }] });
     expect(screen.queryByText('bob')).not.toBeInTheDocument();
     expect(screen.getByLabelText('Monthly limit for bob-renamed')).toHaveValue('1');
     expect(screen.getByLabelText('Limit used by ann')).toHaveAttribute('aria-valuenow', '90');
     expect(screen.getByLabelText('Limit used by bob-renamed')).toHaveAttribute('aria-valuenow', '20');
     pick('bob-renamed', 'Default');
     fireEvent.click(saveButton());
-    await waitFor(() => expect(savedLimits()).toEqual({ unit: 'usd', default: 5, users: [] }));
+    await waitFor(() => expect(savedLimits()).toEqual({ default: 5, users: [] }));
   });
 
   it.each([
@@ -90,18 +89,10 @@ describe('usage limits', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
-  it('never turns dollars into tokens', async () => {
-    await show({ unit: 'usd', default: 5, users: [] });
-    fireEvent.click(screen.getByLabelText('Tokens'));
-    expect(screen.getByLabelText('Default monthly limit per user')).toHaveValue('');
-    fireEvent.click(screen.getByLabelText('US dollars'));
-    expect(screen.getByLabelText('Default monthly limit per user')).toHaveValue('5');
-  });
-
-  it('warns when usage can’t be trusted', async () => {
-    usage = { ...usage, costKnown: false, notSaved: 'No service account.' };
-    await show({ unit: 'usd', default: 5, users: [] });
-    expect(screen.getByText('Some costs are unknown')).toBeInTheDocument();
+  it('warns about models without a price and unsaved usage', async () => {
+    usage = { ...usage, unpriced: ['Local Llama'], notSaved: 'No service account.' };
+    await show({ default: 5, users: [] });
+    expect(screen.getByText(/can’t use Local Llama/)).toBeInTheDocument();
     expect(screen.getByText(/No service account\./)).toBeInTheDocument();
   });
 });

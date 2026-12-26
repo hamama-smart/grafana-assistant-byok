@@ -23,6 +23,7 @@ import { RulesEditor } from '../rules/RulesEditor';
 import { saveOrgRules } from '../chat/SettingsPanel';
 import { resetAssistantCaches } from '../chat/useAssistant';
 import { errorText } from '../errorText';
+import { parseDollars } from '../../assistant/usage';
 import { UsageLimits } from './UsageLimits';
 
 interface ModelRow {
@@ -34,6 +35,9 @@ interface ModelRow {
   contextLength?: number;
   /** Context size users start with; unset = min(window, 128k). */
   defaultContext?: number;
+  /** Dollars per million tokens, for providers that don't list prices. */
+  promptPrice?: number;
+  completionPrice?: number;
 }
 
 /** A model row on the page; `key` tells rows apart while they are edited and removed. */
@@ -83,6 +87,25 @@ function TokenInput({
         if (!Number.isNaN(next)) {
           setText(tokenText(next));
         }
+      }}
+    />
+  );
+}
+
+/** A price in dollars per million tokens; text that isn't one gives NaN. */
+function PriceInput({ value, onChange, label }: { value?: number; onChange: (v?: number) => void; label: string }) {
+  const [text, setText] = useState(value === undefined ? '' : String(value));
+  return (
+    <Input
+      value={text}
+      prefix="$"
+      placeholder="unknown"
+      invalid={Number.isNaN(value)}
+      aria-label={label}
+      inputMode="decimal"
+      onChange={(e) => {
+        setText(e.currentTarget.value);
+        onChange(parseDollars(e.currentTarget.value) ?? undefined);
       }}
     />
   );
@@ -193,6 +216,15 @@ export default function AppConfig({ plugin }: AppConfigProps) {
   }, []);
   const offeredById = new Map(offered.map((m) => [m.id, m]));
 
+  /** The provider doesn't say what the model costs (OpenRouter reports it with every answer). */
+  const needsPrice = (m: ModelRow) =>
+    m.promptPrice !== undefined ||
+    m.completionPrice !== undefined ||
+    (m.id.trim() !== '' &&
+      offered.length > 0 &&
+      !offeredById.get(m.id.trim())?.promptPrice &&
+      !/(^|\.)openrouter\.ai$/.test(hostOf(providerUrl)));
+
   const testConnection = async () => {
     setChecking(true);
     setCheck(null);
@@ -225,6 +257,7 @@ export default function AppConfig({ plugin }: AppConfigProps) {
   const changeModelId = (i: number, id: string) => {
     const known = offeredById.get(id.trim());
     const row = models[i];
+    const noPrice = { promptPrice: undefined, completionPrice: undefined };
     // A label the admin typed stays; one that came from the previous ID is replaced.
     const automatic = !row.label || row.label === row.id || row.label === offeredById.get(row.id.trim())?.name;
     updateModel(
@@ -232,11 +265,12 @@ export default function AppConfig({ plugin }: AppConfigProps) {
       known
         ? {
             id,
+            ...noPrice,
             label: automatic ? (known.name ?? id) : row.label,
             reasoning: known.reasoning,
             vision: known.vision,
           }
-        : { id, ...(automatic ? { label: '' } : {}) }
+        : { id, ...noPrice, ...(automatic ? { label: '' } : {}) }
     );
   };
 
@@ -252,6 +286,16 @@ export default function AppConfig({ plugin }: AppConfigProps) {
     const invalid = clean.find((m) => Number.isNaN(m.contextLength) || Number.isNaN(m.defaultContext));
     if (invalid) {
       setStatus({ ok: false, text: `The context size of ${invalid.label} is not a number. Use e.g. 128k or 200000.` });
+      return;
+    }
+    const priced = clean.find(
+      (m) =>
+        Number.isNaN(m.promptPrice) ||
+        Number.isNaN(m.completionPrice) ||
+        (m.promptPrice === undefined) !== (m.completionPrice === undefined)
+    );
+    if (priced) {
+      setStatus({ ok: false, text: `Enter both prices of ${priced.label} in dollars, e.g. 0.25, or neither.` });
       return;
     }
     if (keySet && !apiKey && hostOf(providerUrl) !== hostOf(savedUrl)) {
@@ -354,7 +398,10 @@ export default function AppConfig({ plugin }: AppConfigProps) {
         </Stack>
       </FieldSet>
 
-      <FieldSet label="Models users can pick">
+      <FieldSet label="Recommended models">
+        <Text color="secondary">
+          Shown first in the model picker, with your settings. Users can also pick any other model the provider offers.
+        </Text>
         <div className={styles.models}>
           {models.map((m, i) => (
             <div key={m.key} className={styles.modelCard}>
@@ -429,6 +476,26 @@ export default function AppConfig({ plugin }: AppConfigProps) {
                     aria-label="Accepts images"
                   />
                 </Field>
+                {needsPrice(m) && (
+                  <>
+                    <Field label="Input price" description="$ per million tokens" className={styles.small}>
+                      <PriceInput
+                        key={m.id}
+                        label={`Input price of ${m.label || m.id}`}
+                        value={m.promptPrice}
+                        onChange={(v) => updateModel(i, { promptPrice: v })}
+                      />
+                    </Field>
+                    <Field label="Output price" description="Needed for usage limits" className={styles.small}>
+                      <PriceInput
+                        key={m.id}
+                        label={`Output price of ${m.label || m.id}`}
+                        value={m.completionPrice}
+                        onChange={(v) => updateModel(i, { completionPrice: v })}
+                      />
+                    </Field>
+                  </>
+                )}
               </div>
             </div>
           ))}

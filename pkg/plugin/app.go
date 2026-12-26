@@ -5,6 +5,7 @@ package plugin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,6 +72,7 @@ func (a *App) CheckHealth(_ context.Context, _ *backend.CheckHealthRequest) (*ba
 
 func (a *App) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /config", a.handleConfig)
+	mux.HandleFunc("GET /models", a.handleModels)
 	mux.HandleFunc("POST /chat/completions", a.handleChat)
 	mux.HandleFunc("POST /provider/check", a.handleProviderCheck)
 	mux.HandleFunc("GET /usage", a.handleOwnUsage)
@@ -107,13 +109,38 @@ func isAdmin(ctx context.Context) bool {
 func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"configured":    a.settings.apiKey != "",
-		"models":        resolveModels(a.settings.Models, a.models.contextLengths(r.Context(), a.client, a.settings.ProviderURL, a.settings.apiKey)),
+		"models":        a.offered(r.Context()).recommended(a.settings.Models),
 		"defaultModel":  a.settings.DefaultModel,
 		"efforts":       Efforts,
 		"defaultEffort": a.settings.DefaultEffort,
 		"orgRules":      a.settings.OrgRules,
 		"isAdmin":       isAdmin(r.Context()),
 	})
+}
+
+// handleModels lists every model the user can pick: the recommended ones first,
+// then the others the provider offers.
+func (a *App) handleModels(w http.ResponseWriter, r *http.Request) {
+	user := backend.UserFromContext(r.Context())
+	if user == nil || user.Login == "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Sign in to use the assistant."})
+		return
+	}
+	list := a.offered(r.Context())
+	limit := a.settings.Limits.forUser(trackerFor(r.Context()).identify(r.Context(), user.Login))
+	out := map[string]any{}
+	models := list.recommended(a.settings.Models)
+	for _, m := range list.all {
+		if !m.usable() || a.settings.model(m.ID) != nil || (limit != nil && !a.costKnown(m.price)) {
+			continue
+		}
+		models = append(models, list.info(m.model()))
+	}
+	out["models"] = models
+	if len(list.all) == 0 {
+		out["error"] = "The provider's list of models can't be read right now."
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // providerCheck is what the configuration page sends to test a provider
@@ -225,16 +252,24 @@ type chatRequest struct {
 	MaxTokens int `json:"max_tokens,omitempty"`
 }
 
-// upstreamRequest builds the provider request: allowed model, reasoning
-// effort, org rules added to the system prompt, streaming with usage.
-func (a *App) upstreamRequest(req chatRequest) (map[string]any, error) {
-	model := a.settings.model(req.Model)
-	if req.Model == "" {
-		model = a.settings.model(a.settings.DefaultModel)
+// findModel returns a recommended model, or any other the provider offers;
+// the default one for an empty ID.
+func (a *App) findModel(ctx context.Context, id string) (Model, bool) {
+	if id == "" {
+		id = a.settings.DefaultModel
 	}
-	if model == nil {
-		return nil, fmt.Errorf("model %q is not allowed", req.Model)
+	if m := a.settings.model(id); m != nil {
+		return *m, true
 	}
+	if m, ok := a.offered(ctx).byID[id]; ok && m.usable() {
+		return m.model(), true
+	}
+	return Model{}, false
+}
+
+// upstreamRequest builds the provider request: reasoning effort, org rules
+// added to the system prompt, streaming with usage.
+func (a *App) upstreamRequest(model Model, req chatRequest) (map[string]any, error) {
 	if len(req.Messages) == 0 {
 		return nil, fmt.Errorf("no messages")
 	}
@@ -298,30 +333,25 @@ func limitTokens(body map[string]any, providerURL string, n int) {
 	}
 }
 
-// price returns the provider's list price of a model, zero if it doesn't say.
-func (a *App) price(ctx context.Context, model string) price {
-	_, prices := a.models.get(ctx, a.client, a.settings.ProviderURL, a.settings.apiKey)
-	return prices[model]
+// offered is the provider's model list; empty if it can't be read.
+func (a *App) offered(ctx context.Context) modelList {
+	return a.models.get(ctx, a.client, a.settings.ProviderURL, a.settings.apiKey)
 }
 
-// knownPrice is price without asking the provider.
-func (a *App) knownPrice(model string) price {
-	_, prices, _ := a.models.known()
-	return prices[model]
-}
+// costKnown reports whether requests to a model with this price can be counted
+// in dollars. OpenRouter reports the cost of each one.
+func (a *App) costKnown(p price) bool { return p.known || isOpenRouter(a.settings.ProviderURL) }
 
-// costKnown reports whether the cost of every model users can pick is known:
-// OpenRouter reports it, and some other servers list their prices.
-func (a *App) costKnown(ctx context.Context) bool {
-	if isOpenRouter(a.settings.ProviderURL) {
-		return true
-	}
+// unpriced returns the recommended models that users with a limit can't use,
+// because nobody knows what they cost.
+func (a *App) unpriced(ctx context.Context) []string {
+	list, out := a.offered(ctx), []string{}
 	for _, m := range a.settings.Models {
-		if a.price(ctx, m.ID) == (price{}) {
-			return false
+		if !a.costKnown(list.price(m)) {
+			out = append(out, cmp.Or(m.Label, m.ID))
 		}
 	}
-	return true
+	return out
 }
 
 // isOpenRouter reports whether the provider takes OpenRouter's extra request fields.
@@ -359,24 +389,46 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request: " + err.Error()})
 		return
 	}
-	body, err := a.upstreamRequest(req)
+	model, ok := a.findModel(r.Context(), req.Model)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("The model %q isn't available. Pick another one.", req.Model)})
+		return
+	}
+	body, err := a.upstreamRequest(model, req)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	limits, model := a.settings.Limits, body["model"].(string)
 	usage := trackerFor(r.Context())
 	id := usage.identify(r.Context(), user.Login)
-	limit, estimate := limits.forUser(id), estimateRequest(req, a.knownPrice(model))
-	done, ok := usage.begin(r.Context(), id, limit, limits.unit(), estimate)
+	limit := a.settings.Limits.forUser(id)
+	list, _ := a.models.known()
+	cost := list.price(model)
+	if limit != nil && *limit > 0 && !a.costKnown(cost) {
+		// Otherwise a model without a price would get around the limit.
+		if cost = a.offered(r.Context()).price(model); !cost.known {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("Nobody knows what %s costs, so it can't be used with a monthly limit. Pick another model, or ask a Grafana admin to enter its price.", cmp.Or(model.Label, model.ID)),
+				"code":  "unknown_cost",
+			})
+			return
+		}
+	}
+	estimate := estimateRequest(req, cost)
+	done, ok := usage.begin(r.Context(), id, limit, estimate)
 	if !ok {
 		writeJSON(w, http.StatusPaymentRequired, map[string]any{
-			"error": limitMessage(*limit, limits.unit(), time.Now()), "code": "usage_limit", "status": http.StatusPaymentRequired,
+			"error": limitMessage(*limit, time.Now()), "code": "usage_limit", "status": http.StatusPaymentRequired,
 		})
 		return
 	}
 	// A request the provider didn't answer costs nothing.
-	defer func() { done(Usage{}) }()
+	answered := false
+	defer func() {
+		if !answered {
+			done(Usage{})
+		}
+	}()
 
 	payload, _ := json.Marshal(body)
 	ctx, cancel := context.WithCancel(r.Context())
@@ -420,13 +472,14 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 	defer watchdog.Stop()
 	var meter streamMeter
 	// Also when the user stops the answer halfway.
+	answered = true
 	defer func() {
-		if meter.cost != nil {
-			done(meter.usage(estimate, price{}))
+		if meter.cost != nil || cost.known {
+			done(meter.usage(estimate, cost))
 			return
 		}
 		// The answer must not wait for the price list.
-		go func() { done(meter.usage(estimate, a.price(context.Background(), model))) }()
+		go func() { done(meter.usage(estimate, a.offered(context.Background()).price(model))) }()
 	}()
 	buf := make([]byte, 32<<10)
 	for {

@@ -37,9 +37,8 @@ func TestLimitForUser(t *testing.T) {
 
 func TestLimitMessage(t *testing.T) {
 	december := time.Date(2026, 12, 26, 23, 0, 0, 0, time.UTC)
-	assert.Contains(t, limitMessage(5, unitUSD, december), "($5.00). It starts over on January 1.")
-	assert.Contains(t, limitMessage(1234567, unitTokens, december), "(1,234,567 tokens)")
-	assert.Contains(t, limitMessage(0, unitUSD, december), "hasn't given you access")
+	assert.Contains(t, limitMessage(5, december), "($5.00). It starts over on January 1.")
+	assert.Contains(t, limitMessage(0, december), "hasn't given you access")
 }
 
 func TestMeter(t *testing.T) {
@@ -135,7 +134,7 @@ func TestTrackerCountsAndStops(t *testing.T) {
 	tr := newUsageTracker(store)
 	alice := userID{UID: "u1", Login: "alice"}
 	use := func(cost float64) bool {
-		done, ok := tr.begin(ctx, alice, num(1), unitUSD, Usage{})
+		done, ok := tr.begin(ctx, alice, num(1), Usage{})
 		if ok {
 			done(Usage{Cost: cost, Tokens: 10, Requests: 1})
 			done(Usage{Cost: 100})
@@ -151,7 +150,7 @@ func TestTrackerCountsAndStops(t *testing.T) {
 	eventually(t, func() bool { return store.of(month, "u1").Requests == 2 }, "saved once each")
 
 	// A restarted Grafana goes on from what was saved.
-	_, ok := newUsageTracker(store).begin(ctx, alice, num(1), unitUSD, Usage{})
+	_, ok := newUsageTracker(store).begin(ctx, alice, num(1), Usage{})
 	assert.False(t, ok)
 }
 
@@ -161,7 +160,7 @@ func TestTrackerReservesRunningRequests(t *testing.T) {
 	started := 0
 	var finish []func(Usage)
 	for range 10 {
-		if done, ok := tr.begin(context.Background(), u, num(1), unitUSD, Usage{Cost: 0.5, Requests: 1}); ok {
+		if done, ok := tr.begin(context.Background(), u, num(1), Usage{Cost: 0.5, Requests: 1}); ok {
 			started++
 			finish = append(finish, done)
 		}
@@ -170,7 +169,7 @@ func TestTrackerReservesRunningRequests(t *testing.T) {
 	for _, done := range finish {
 		done(Usage{})
 	}
-	_, ok := tr.begin(context.Background(), u, num(1), unitUSD, Usage{})
+	_, ok := tr.begin(context.Background(), u, num(1), Usage{})
 	assert.True(t, ok, "requests that failed cost nothing")
 }
 
@@ -181,15 +180,15 @@ func TestTrackerNewMonth(t *testing.T) {
 	var mu sync.Mutex
 	tr.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
 	u := userID{UID: "u1", Login: "a"}
-	done, _ := tr.begin(context.Background(), u, num(1), unitUSD, Usage{})
+	done, _ := tr.begin(context.Background(), u, num(1), Usage{})
 	done(Usage{Cost: 2, Requests: 1})
-	_, ok := tr.begin(context.Background(), u, num(1), unitUSD, Usage{})
+	_, ok := tr.begin(context.Background(), u, num(1), Usage{})
 	assert.False(t, ok)
 	eventually(t, func() bool { return store.of("2026-12", "u1").Cost == 2 }, "December saved")
 	mu.Lock()
 	now = now.Add(2 * time.Minute)
 	mu.Unlock()
-	_, ok = tr.begin(context.Background(), u, num(1), unitUSD, Usage{})
+	_, ok = tr.begin(context.Background(), u, num(1), Usage{})
 	assert.True(t, ok)
 	assert.Equal(t, 2.0, store.of("2026-12", "u1").Cost)
 }
@@ -198,10 +197,10 @@ func TestTrackerWhenStorageFails(t *testing.T) {
 	store := &memoryStore{fail: errors.New("down")}
 	tr := newUsageTracker(store)
 	u := userID{UID: "u1", Login: "a"}
-	done, ok := tr.begin(context.Background(), u, num(1), unitUSD, Usage{})
+	done, ok := tr.begin(context.Background(), u, num(1), Usage{})
 	require.True(t, ok, "answers don't stop because the storage does")
 	done(Usage{Cost: 2, Requests: 1})
-	_, ok = tr.begin(context.Background(), u, num(1), unitUSD, Usage{})
+	_, ok = tr.begin(context.Background(), u, num(1), Usage{})
 	assert.False(t, ok, "but it still counts")
 	rows, problem := tr.all(context.Background())
 	assert.Equal(t, "down", problem)
@@ -221,7 +220,7 @@ func TestTrackerKeepsWhatWasCountedBeforeTheIDWasKnown(t *testing.T) {
 	tr := newUsageTracker(store)
 	id := tr.identify(context.Background(), "a")
 	assert.Equal(t, userID{Login: "a"}, id)
-	done, _ := tr.begin(context.Background(), id, nil, unitUSD, Usage{})
+	done, _ := tr.begin(context.Background(), id, nil, Usage{})
 	done(Usage{Cost: 2, Requests: 1})
 	store.mu.Lock()
 	store.fail = nil
@@ -361,7 +360,7 @@ func TestChatEnforcesTheLimit(t *testing.T) {
 	trackersMu.Lock()
 	clear(trackers)
 	trackersMu.Unlock()
-	a := newTestApp(t, `{"providerUrl":"`+provider.URL+`","models":[{"id":"m"}],"limits":{"unit":"usd","default":1,"users":[{"login":"vip"},{"login":"blocked","limit":0}]}}`, "k")
+	a := newTestApp(t, `{"providerUrl":"`+provider.URL+`","models":[{"id":"m"}],"limits":{"default":1,"users":[{"login":"vip"},{"login":"blocked","limit":0}]}}`, "k")
 	const hello = `{"messages":[{"role":"user","content":"hello"}]}`
 	ask := func(login string) *httptest.ResponseRecorder {
 		return call(t, a, http.MethodPost, "/chat/completions", hello, &backend.User{Login: login, Role: "Viewer"})
@@ -384,14 +383,14 @@ func TestChatEnforcesTheLimit(t *testing.T) {
 
 	assert.Equal(t, http.StatusForbidden, call(t, a, http.MethodGet, "/usage/all", "", &backend.User{Login: "al", Role: "Editor"}).Code)
 	var all struct {
-		Users     []userUsage `json:"users"`
-		NotSaved  string      `json:"notSaved"`
-		CostKnown bool        `json:"costKnown"`
+		Users    []userUsage `json:"users"`
+		NotSaved string      `json:"notSaved"`
+		Unpriced []string    `json:"unpriced"`
 	}
 	require.NoError(t, json.Unmarshal(call(t, a, http.MethodGet, "/usage/all", "", &backend.User{Login: "x", Role: "Admin"}).Body.Bytes(), &all))
 	assert.Equal(t, "vip", all.Users[0].Login)
 	assert.NotEmpty(t, all.NotSaved, "says that a restart loses the numbers")
-	assert.True(t, all.CostKnown)
+	assert.Empty(t, all.Unpriced)
 
 	// Stopping an answer before the provider reports its cost doesn't make it free.
 	ctx, cancel := context.WithCancel(backend.WithUser(context.Background(), &backend.User{Login: "sly"}))
@@ -402,5 +401,51 @@ func TestChatEnforcesTheLimit(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	cancel()
 	<-finished
-	eventually(t, func() bool { return ask("sly").Code == http.StatusPaymentRequired }, "1000 tokens at $0.01 are over the limit")
+	usedBy := func(login string) float64 {
+		var u usageStatus
+		require.NoError(t, json.Unmarshal(call(t, a, http.MethodGet, "/usage", "", &backend.User{Login: login}).Body.Bytes(), &u))
+		return u.Used
+	}
+	eventually(t, func() bool { return usedBy("sly") >= 10 }, "1000 tokens at $0.01")
+	assert.Equal(t, http.StatusPaymentRequired, ask("sly").Code)
+}
+
+func TestLimitedUsersOnlyGetModelsWithAKnownCost(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			_, _ = io.WriteString(w, `{"data":[{"id":"free","pricing":{"prompt":"0","completion":"0"}},{"id":"mystery"},{"id":"rec"},{"id":"set"}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":1000}}\n\n")
+	}))
+	defer provider.Close()
+	trackersMu.Lock()
+	clear(trackers)
+	trackersMu.Unlock()
+	a := newTestApp(t, `{"providerUrl":"`+provider.URL+`","models":[{"id":"rec","label":"Rec"},{"id":"set","promptPrice":100,"completionPrice":900}],"limits":{"default":1,"users":[{"login":"vip"},{"login":"none","limit":0}]}}`, "k")
+	ask := func(login, model string) *httptest.ResponseRecorder {
+		return call(t, a, http.MethodPost, "/chat/completions", `{"model":"`+model+`","messages":[{"role":"user","content":"x"}]}`, &backend.User{Login: login})
+	}
+	assert.Equal(t, 200, ask("al", "free").Code)
+	for _, m := range []string{"mystery", "rec"} {
+		rec := ask("al", m)
+		assert.Equal(t, 400, rec.Code)
+		assert.Contains(t, rec.Body.String(), "unknown_cost")
+		assert.Equal(t, 200, ask("vip", m).Code, "no limit, no need to know")
+	}
+	assert.Contains(t, ask("none", "mystery").Body.String(), "hasn't given you access")
+	assert.Equal(t, 200, ask("al", "set").Code)
+	assert.Equal(t, http.StatusPaymentRequired, ask("al", "set").Code, "$1 at the admin's price")
+
+	ids := func(login string) (out []string) {
+		var res struct{ Models []modelInfo }
+		require.NoError(t, json.Unmarshal(call(t, a, http.MethodGet, "/models", "", &backend.User{Login: login}).Body.Bytes(), &res))
+		for _, m := range res.Models {
+			out = append(out, m.ID)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"rec", "set", "free"}, ids("al"))
+	assert.Equal(t, []string{"rec", "set", "free", "mystery"}, ids("vip"))
+	assert.Contains(t, call(t, a, http.MethodGet, "/usage/all", "", &backend.User{Login: "x", Role: "Admin"}).Body.String(), `"unpriced":["Rec"]`)
 }

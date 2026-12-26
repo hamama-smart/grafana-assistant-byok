@@ -7,7 +7,6 @@ const get = jest.fn();
 jest.mock('@grafana/runtime', () => ({ getBackendSrv: () => ({ get: (...a: unknown[]) => get(...a) }) }));
 
 const usage = (used: number, limit: number | null): OwnUsage => ({
-  unit: 'usd',
   limit,
   used,
   usage: { cost: used, tokens: 42000, requests: 3 },

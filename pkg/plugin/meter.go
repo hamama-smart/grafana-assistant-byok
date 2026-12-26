@@ -14,8 +14,12 @@ const (
 	maxEventBytes = 1 << 20
 )
 
-// price is the provider's list price in dollars per token.
-type price struct{ prompt, completion float64 }
+// price is a model's price in dollars per token.
+type price struct {
+	prompt, completion float64
+	// known tells a free model from one whose price nobody said.
+	known bool
+}
 
 // streamMeter reads the usage from a provider's stream while it is relayed.
 type streamMeter struct {
