@@ -46,6 +46,15 @@ export function bare(e: Exchange): Version['exchange'] {
   return rest;
 }
 
+/**
+ * Every answer to the last message, including one that was interrupted before
+ * it could be added to the list. `messages` are the ones of this exchange.
+ */
+export function allVersions(e: Exchange, messages: ChatMessage[]): Version[] {
+  const known = e.versions ?? [];
+  return known.length && (e.version ?? 0) < known.length ? known : [...known, { exchange: bare(e), messages }];
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -90,32 +99,49 @@ export function loadConversations(login: string, storage: Storage = window.local
   }
 }
 
-/** Saves the conversation (newest first, empty ones skipped) and returns the updated list. */
+/**
+ * Saves the conversation (newest first, empty ones skipped) and returns the
+ * updated list. Calls `onFull` if the browser has no room for it.
+ */
 export function saveConversation(
   login: string,
   conversation: Conversation,
-  storage: Storage = window.localStorage
+  storage: Storage = window.localStorage,
+  onFull?: () => void
 ): Conversation[] {
   conversation = shortened(withoutImages(conversation));
   const others = loadConversations(login, storage).filter((c) => c.id !== conversation.id);
   const list = conversation.exchanges.length ? [conversation, ...others] : others;
   const trimmed = list.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_CONVERSATIONS);
-  // Storage full (the quota is shared with Grafana): leave out the oldest
-  // conversations, one at a time, never the one being saved.
   const keep = conversation.exchanges.length
     ? [conversation, ...trimmed.filter((c) => c.id !== conversation.id)]
     : trimmed;
-  for (let n = keep.length; n >= 1; n--) {
-    const fits = keep.slice(0, n);
+  const store = (fits: Conversation[]) => {
     try {
       storage.setItem(conversationsKey(login), JSON.stringify(fits));
-      return fits.sort((a, b) => b.updatedAt - a.updatedAt);
+      return true;
     } catch {
-      // try with one fewer
+      return false;
+    }
+  };
+  const newestFirst = (list: Conversation[]) => [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+  if (store(keep)) {
+    return newestFirst(keep);
+  }
+  // Storage full (the quota is shared with Grafana): save this conversation
+  // without its other answers and with short tool results, then leave out the
+  // oldest conversations, one at a time, never the one being saved.
+  const [first, ...rest] = keep;
+  const small = conversation.exchanges.length ? slim(first) : first;
+  for (let n = rest.length; n >= 0; n--) {
+    const fits = [small, ...rest.slice(0, n)];
+    if (store(fits)) {
+      return newestFirst([first, ...rest.slice(0, n)]);
     }
   }
-  // Even this conversation alone doesn't fit: it lives on in memory until the page closes.
-  return keep;
+  // Even this conversation alone doesn't fit.
+  onFull?.();
+  return newestFirst(keep);
 }
 
 export function deleteConversation(login: string, id: string, storage: Storage = window.localStorage): Conversation[] {
@@ -170,11 +196,22 @@ function shortened(c: Conversation): Conversation {
           : { versions: undefined, version: undefined }
         : {}),
     })),
-    messages: c.messages.map((m, i) =>
-      m.role === 'tool' && i < recent && m.content.length > MAX_SAVED_RESULT
-        ? { ...m, content: `${m.content.slice(0, MAX_SAVED_RESULT)}\n…[shortened to save space]` }
-        : m
-    ),
+    messages: c.messages.map((m, i) => (i < recent ? shortResult(m) : m)),
+  };
+}
+
+function shortResult(m: ChatMessage): ChatMessage {
+  return m.role === 'tool' && m.content.length > MAX_SAVED_RESULT + 100
+    ? { ...m, content: `${m.content.slice(0, MAX_SAVED_RESULT)}\n…[shortened to save space]` }
+    : m;
+}
+
+/** The least a conversation needs: one answer per message, and short tool results. */
+function slim(c: Conversation): Conversation {
+  return {
+    ...c,
+    exchanges: c.exchanges.map((e) => bare(e)),
+    messages: c.messages.map(shortResult),
   };
 }
 

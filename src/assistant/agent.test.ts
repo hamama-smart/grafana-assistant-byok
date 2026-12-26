@@ -7,10 +7,11 @@ import {
   STOPPED_NOTE,
   Step,
   StoppedError,
+  closeAnswer,
   runAgent,
   truncate,
 } from './agent';
-import { AssistantTurn } from './stream';
+import { AssistantTurn, applyChunk } from './stream';
 
 const text = (content: string, reasoning = ''): AssistantTurn => ({ content, reasoning, toolCalls: [] });
 const call = (id: string, name: string, args = '{}'): AssistantTurn => ({
@@ -281,6 +282,61 @@ describe('runAgent', () => {
     await runAgent(user, d, () => {}, new AbortController().signal);
     expect(most).toBe(2);
     expect(seen[1].filter((m) => m.role === 'tool').map((m) => m.content)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('runs nothing more once the user has stopped, and keeps what finished', async () => {
+    const stop = new AbortController();
+    const ran: string[] = [];
+    const { d } = deps(
+      [{ content: '', reasoning: '', toolCalls: ['one', 'two', 'three'].map((n) => call(n, n).toolCalls[0]) }],
+      async (name) => {
+        ran.push(name);
+        stop.abort();
+        return { text: `did ${name}`, isError: false };
+      }
+    );
+    const e = await runAgent(user, { ...d, afterTool: () => ran.push('navigated') }, () => {}, stop.signal).catch(
+      (x) => x
+    );
+    expect(ran).toEqual(['one']);
+    expect(e).toBeInstanceOf(StoppedError);
+    const results = e.added.filter((m: ChatMessage) => m.role === 'tool').map((m: ChatMessage) => m.content);
+    expect(results).toEqual(['did one', expect.stringMatching(/^Not run/), expect.stringMatching(/^Not run/)]);
+  });
+
+  it('gives every tool call an id of its own', async () => {
+    const { d } = deps([call('tool_0', 'a'), call('tool_0', 'b'), call('', 'c'), text('ok')]);
+    const { added } = await runAgent(user, d, () => {}, new AbortController().signal);
+    const ids = added.flatMap((m) => (m.role === 'assistant' ? (m.tool_calls ?? []).map((c) => c.id) : []));
+    expect(new Set(ids).size).toBe(3);
+    expect(ids).not.toContain('');
+    expect(added.flatMap((m) => (m.role === 'tool' ? [m.tool_call_id] : []))).toEqual(ids);
+  });
+
+  it('closes a call left open although an earlier one had the same id', () => {
+    const c = call('tool_0', 'a').toolCalls;
+    const added: ChatMessage[] = [
+      { role: 'assistant', content: '', tool_calls: c },
+      { role: 'tool', tool_call_id: 'tool_0', content: 'x' },
+      { role: 'assistant', content: '', tool_calls: c },
+    ];
+    expect(closeAnswer(added, '', 'note', 'not run').map((m) => m.role)).toEqual([
+      'assistant',
+      'tool',
+      'assistant',
+      'tool',
+      'assistant',
+    ]);
+  });
+
+  it('gives reasoning_content back to servers that send it, and only to them', async () => {
+    const think = applyChunk(call('c1', 'a'), { choices: [{ delta: { reasoning_content: 'Hmm' } }] });
+    const { d, seen } = deps([think, text('ok')]);
+    await runAgent(user, d, () => {}, new AbortController().signal);
+    expect(seen[1][1]).toMatchObject({ role: 'assistant', reasoning_content: 'Hmm' });
+    const other = deps([applyChunk(call('c1', 'a'), { choices: [{ delta: { reasoning: 'Hmm' } }] }), text('ok')]);
+    await runAgent(user, other.d, () => {}, new AbortController().signal);
+    expect(other.seen[1][1]).not.toHaveProperty('reasoning_content');
   });
 
   it('truncates large tool results', () => {

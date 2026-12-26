@@ -11,7 +11,7 @@ export type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; 
 export type ChatMessage =
   | { role: 'system'; content: string }
   | { role: 'user'; content: string | ContentPart[] }
-  | { role: 'assistant'; content: string; tool_calls?: ToolCall[] }
+  | { role: 'assistant'; content: string; tool_calls?: ToolCall[]; reasoning_content?: string }
   | { role: 'tool'; tool_call_id: string; content: string };
 
 export interface ToolResult {
@@ -103,7 +103,6 @@ export const EMPTY_ANSWER = 'The model returned an empty answer.';
  * gets a result, and the note says why the answer ends there.
  */
 export function closeAnswer(added: ChatMessage[], partial: string, note: string, notRun: string): ChatMessage[] {
-  const answered = new Set(added.flatMap((m) => (m.role === 'tool' ? [m.tool_call_id] : [])));
   const out: ChatMessage[] = [];
   let open: ToolCall[] = [];
   const settle = () => {
@@ -118,11 +117,22 @@ export function closeAnswer(added: ChatMessage[], partial: string, note: string,
     }
     out.push(m);
     if (m.role === 'assistant') {
-      open = (m.tool_calls ?? []).filter((c) => !answered.has(c.id));
+      open = [...(m.tool_calls ?? [])];
+    } else if (m.role === 'tool') {
+      // By position: ids may repeat from one round to the next.
+      const i = open.findIndex((c) => c.id === m.tool_call_id);
+      if (i !== -1) {
+        open.splice(i, 1);
+      }
     }
   }
   settle();
-  out.push({ role: 'assistant', content: partial ? `${partial}\n\n${note}` : note });
+  const thinks = added.some((m) => m.role === 'assistant' && m.reasoning_content !== undefined);
+  out.push({
+    role: 'assistant',
+    content: partial ? `${partial}\n\n${note}` : note,
+    ...(thinks ? { reasoning_content: '' } : {}),
+  });
   return out;
 }
 
@@ -188,6 +198,16 @@ export async function runAgent(
   const emit = () => onSteps(steps.map((s) => ({ ...s })));
 
   const seenCalls = new Map<string, number>();
+  const ids = new Set(messages.flatMap((m) => (m.role === 'assistant' ? (m.tool_calls ?? []).map((c) => c.id) : [])));
+  /** Some servers number the calls anew in every answer, or not at all. */
+  const unique = (call: ToolCall): ToolCall => {
+    let id = call.id;
+    for (let n = 1; !id || ids.has(id); n++) {
+      id = `${call.id || 'call'}_${n}`;
+    }
+    ids.add(id);
+    return id === call.id ? call : { ...call, id };
+  };
   let partial = '';
   try {
     return await loop();
@@ -241,12 +261,17 @@ export async function runAgent(
       partial = '';
       usage = addUsage(usage, turn.usage);
       const tIdx = thinkingIndex === -1 ? textIndex : textIndex + 1;
-      const calls = final ? [] : turn.toolCalls.filter((c) => c.function.name);
+      const calls = final ? [] : turn.toolCalls.filter((c) => c.function.name).map(unique);
       // Providers reject a conversation with broken JSON in it, so a cut-off call is kept without its arguments.
       const kept = calls.map((c) =>
         argumentsComplete(c.function.arguments) ? c : { ...c, function: { ...c.function, arguments: '{}' } }
       );
-      push({ role: 'assistant', content: turn.content, ...(kept.length ? { tool_calls: kept } : {}) });
+      push({
+        role: 'assistant',
+        content: turn.content,
+        ...(kept.length ? { tool_calls: kept } : {}),
+        ...(turn.returnReasoning ? { reasoning_content: turn.reasoning } : {}),
+      });
       if (!turn.content) {
         steps.splice(tIdx, 1);
       }
@@ -294,7 +319,9 @@ export async function runAgent(
       };
       const record = (call: ToolCall, result: ToolResult) => {
         const { name, arguments: raw } = call.function;
-        deps.afterTool?.(name, result);
+        if (!signal.aborted) {
+          deps.afterTool?.(name, result);
+        }
         const signature = `${name} ${raw}`;
         const repeats = (seenCalls.get(signature) ?? 0) + 1;
         seenCalls.set(signature, repeats);
@@ -319,6 +346,8 @@ export async function runAgent(
         }
       };
       for (let i = 0; i < calls.length;) {
+        // Tools may finish after the user pressed Stop; the ones behind them must not start.
+        signal.throwIfAborted();
         // Neighbouring calls that only read run together.
         const batch = [calls[i]];
         while (
@@ -335,10 +364,21 @@ export async function runAgent(
           return () => run(call, index);
         });
         emit();
-        const results = await Promise.all(running.map((r) => r()));
-        batch.forEach((call, n) => record(call, results[n]));
+        const results = await Promise.allSettled(running.map((r) => r()));
+        // What finished counts, also when the others were stopped.
+        batch.forEach((call, n) => {
+          const r = results[n];
+          if (r.status === 'fulfilled') {
+            record(call, r.value);
+          }
+        });
+        const stopped = results.find((r) => r.status === 'rejected');
+        if (stopped) {
+          throw stopped.reason;
+        }
         i += batch.length;
       }
+      signal.throwIfAborted();
       onRound?.([...added]);
       if (images.length) {
         // Tool messages can't carry images, so they follow as a user message (this run only).

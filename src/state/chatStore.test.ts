@@ -308,6 +308,94 @@ describe('ChatStore', () => {
     expect(store.getState().conversations[0].title).toBe('New name');
   });
 
+  it('keeps a conversation the browser has no room for until the page closes', async () => {
+    const storage = new MemoryStorage();
+    const { env } = fakeEnv();
+    store = new ChatStore('alice', storage as unknown as Storage);
+    await store.send('first', env);
+    const id = store.getState().current.id;
+    expect(store.isUnsaved(id)).toBe(false);
+    storage.setItem = () => {
+      throw new DOMException('full', 'QuotaExceededError');
+    };
+    await store.send('second', env);
+    expect(store.isUnsaved(id)).toBe(true);
+    store.newChat();
+    store.select(id);
+    expect(store.getState().current.exchanges.map((e) => [e.user, e.pending])).toEqual([
+      ['first', undefined],
+      ['second', undefined],
+    ]);
+    await store.send('third', env);
+    expect(store.getState().conversations.map((c) => c.id)).toEqual([id]);
+  });
+
+  it('goes on in a conversation another tab renamed meanwhile', async () => {
+    const storage = new MemoryStorage() as unknown as Storage;
+    const { env } = fakeEnv();
+    const a = new ChatStore('alice', storage);
+    await a.send('first', env);
+    const id = a.getState().current.id;
+    const b = new ChatStore('alice', storage);
+    let finish = () => {};
+    const slow = {
+      makeDeps: async (): Promise<AgentDeps> => ({
+        complete: () =>
+          new Promise((r) => (finish = () => r({ content: 'late answer', reasoning: '', toolCalls: [] }))),
+        callTool: async () => ({ text: '', isError: false }),
+      }),
+    };
+    const answering = a.send('second', slow);
+    await new Promise((r) => setTimeout(r));
+    b.rename(id, 'Renamed');
+    finish();
+    await answering;
+    const saved = new ChatStore('alice', storage).getState().conversations;
+    expect(saved.map((c) => [c.id, c.title, c.exchanges.length])).toEqual([[id, 'Renamed', 2]]);
+    expect(a.getState().current.title).toBe('Renamed');
+  });
+
+  it('keeps an interrupted retry as an answer of its own', async () => {
+    const storage = new MemoryStorage() as unknown as Storage;
+    const { env } = fakeEnv();
+    const a = new ChatStore('alice', storage);
+    await a.send('question', env);
+    const never = {
+      makeDeps: async (): Promise<AgentDeps> => ({
+        complete: () => new Promise(() => {}),
+        callTool: async () => ({ text: '', isError: false }),
+      }),
+    };
+    void a.send('question, edited', never, { retry: true });
+    await new Promise((r) => setTimeout(r));
+    // The page reloads; the old tab's sign of life is gone.
+    for (const k of Array.from({ length: storage.length }, (_, i) => storage.key(i)!)) {
+      if (/running|beat|alive/.test(k)) {
+        storage.removeItem(k);
+      }
+    }
+    const b = new ChatStore('alice', storage);
+    b.showVersion(0);
+    expect(b.getState().current.exchanges[0]).toMatchObject({ user: 'question', version: 0 });
+    b.showVersion(1);
+    expect(b.getState().current.exchanges[0]).toMatchObject({ user: 'question, edited', version: 1, pending: true });
+    await b.send('question, edited', env, { retry: true });
+    expect(b.getState().current.exchanges[0].versions).toHaveLength(3);
+  });
+
+  it('gives the draft back after an edit is sent, or the last message is asked again', async () => {
+    const { env } = fakeEnv();
+    await store.send('first', env);
+    store.setInput('a long draft');
+    store.startEdit();
+    store.setInput('first, fixed');
+    await store.send('first, fixed', env, { retry: true, typed: true });
+    expect(store.getState()).toMatchObject({ input: 'a long draft', editing: null });
+    store.startEdit();
+    await store.send('first, fixed', env, { retry: true });
+    expect(store.getState()).toMatchObject({ input: 'a long draft', editing: null });
+  });
+
   it('starts a new chat and selects or deletes saved ones', async () => {
     const { env } = fakeEnv();
     await store.send('one', env);

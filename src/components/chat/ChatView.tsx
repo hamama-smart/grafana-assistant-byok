@@ -280,6 +280,12 @@ export function ChatView({ variant, request, presentation }: Props) {
           </div>
         </Alert>
       )}
+      {store.isUnsaved(state.current.id) && (
+        <Alert title="This conversation isn’t saved" severity="warning" className={styles.alert}>
+          Your browser’s storage is full, so it will be gone when you close this page. Delete older conversations to
+          make room.
+        </Alert>
+      )}
       {health.state === 'ok' && !a.mcpEnabled && (
         <Alert title="Grafana tools are unavailable" severity="info" className={styles.alert}>
           {a.mcpError?.message ??

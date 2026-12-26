@@ -23,7 +23,7 @@ import {
   Exchange,
   MAX_VERSIONS,
   Version,
-  bare,
+  allVersions,
   conversationsKey,
   deleteConversation,
   loadConversations,
@@ -172,10 +172,11 @@ export class ChatStore {
       if (e.key !== conversationsKey(this.login)) {
         return;
       }
-      const conversations = loadConversations(this.login, this.storage);
+      const conversations = this.withUnsaved(loadConversations(this.login, this.storage));
       const { current } = this.state;
       const stored = conversations.find((c) => c.id === current.id);
-      const newer = stored && stored.rev !== current.rev && stored.updatedAt >= current.updatedAt;
+      const newer =
+        stored && (stored.rev !== current.rev ? stored.updatedAt >= current.updatedAt : stored.title !== current.title);
       this.set({ conversations, ...(newer && !this.busy && !this.state.editing ? { current: stored } : {}) });
     };
     target.addEventListener('storage', onStorage);
@@ -219,17 +220,44 @@ export class ChatStore {
 
   /** Saves with a new revision. If another tab saved the conversation meanwhile, this one becomes a copy. */
   private save(c: Conversation): Conversation {
-    const stored = loadConversations(this.login, this.storage).find((x) => x.id === c.id);
+    const stored = this.find(c.id);
     const conflict = stored?.rev !== undefined && stored.rev !== c.rev;
     const saved: Conversation = {
       ...c,
-      ...(conflict ? { id: newConversation().id } : {}),
+      // Renaming, here or in another tab, changes the title but not the revision.
+      ...(conflict ? { id: newConversation().id } : { title: stored?.title || c.title }),
       rev: Math.random().toString(36).slice(2, 10),
     };
-    this.conversationsSaved = saveConversation(this.login, saved, this.storage);
+    this.store(saved);
     return saved;
   }
   private conversationsSaved: Conversation[] = [];
+
+  private store(c: Conversation) {
+    this.unsaved.delete(c.id);
+    const list = saveConversation(this.login, c, this.storage, () => this.unsaved.set(c.id, c));
+    this.conversationsSaved = this.withUnsaved(list);
+  }
+
+  /** Conversations the browser has no room for: they last until the page closes. */
+  private unsaved = new Map<string, Conversation>();
+
+  isUnsaved(id: string): boolean {
+    return this.unsaved.has(id);
+  }
+
+  private withUnsaved(list: Conversation[]): Conversation[] {
+    return this.unsaved.size
+      ? [...this.unsaved.values(), ...list.filter((c) => !this.unsaved.has(c.id))].sort(
+          (a, b) => b.updatedAt - a.updatedAt
+        )
+      : list;
+  }
+
+  /** The newest copy of a conversation. */
+  private find(id: string): Conversation | undefined {
+    return this.unsaved.get(id) ?? loadConversations(this.login, this.storage).find((x) => x.id === id);
+  }
 
   setModel(model: string) {
     this.set({ model });
@@ -309,10 +337,7 @@ export class ChatStore {
       return;
     }
     const c =
-      this.running?.id === id
-        ? this.running
-        : (loadConversations(this.login, this.storage).find((x) => x.id === id) ??
-          this.state.conversations.find((x) => x.id === id));
+      this.running?.id === id ? this.running : (this.find(id) ?? this.state.conversations.find((x) => x.id === id));
     if (c) {
       this.set({ current: c, ...this.endEdit() });
     }
@@ -324,26 +349,30 @@ export class ChatStore {
       return undefined;
     }
     const removed = this.state.conversations.find((c) => c.id === id);
-    const conversations = deleteConversation(this.login, id, this.storage);
+    this.unsaved.delete(id);
+    const conversations = this.withUnsaved(deleteConversation(this.login, id, this.storage));
     const open = this.state.current.id === id;
     this.set({ conversations, ...(open ? { current: newConversation(), ...this.endEdit() } : {}) });
     return removed;
   }
 
   restore(c: Conversation) {
-    this.set({ conversations: saveConversation(this.login, c, this.storage) });
+    this.store(c);
+    this.set({ conversations: this.conversationsSaved });
   }
 
   rename(id: string, title: string) {
     const name = title.replace(/\s+/g, ' ').trim();
-    const c = loadConversations(this.login, this.storage).find((x) => x.id === id);
+    const c = this.find(id);
     if (!c || !name || this.running?.id === id) {
       return;
     }
-    const saved = this.save({ ...c, title: name });
+    // The revision stays: whoever is answering this conversation goes on in it.
+    this.store({ ...c, title: name });
+    const { current } = this.state;
     this.set({
       conversations: this.conversationsSaved,
-      ...(this.state.current.id === id ? { current: saved } : {}),
+      ...(current.id === id ? { current: { ...current, title: name } } : {}),
     });
   }
 
@@ -374,11 +403,15 @@ export class ChatStore {
   showVersion(index: number) {
     const c = this.state.current;
     const last = c.exchanges[c.exchanges.length - 1];
-    const v = last?.versions?.[index];
-    if (!v || this.busy) {
+    if (!last || this.busy || this.answeredElsewhere(c.id)) {
       return;
     }
-    const exchange: Exchange = { ...v.exchange, versions: last.versions, version: index };
+    const versions = allVersions(last, c.messages.slice(last.messagesBefore ?? 0));
+    const v = versions[index];
+    if (!v) {
+      return;
+    }
+    const exchange: Exchange = { ...v.exchange, versions, version: index };
     const saved = this.save({
       ...c,
       exchanges: [...c.exchanges.slice(0, -1), exchange],
@@ -477,7 +510,7 @@ export class ChatStore {
       const before = last.messagesBefore ?? base.messages.length;
       const sent = base.messages[before]?.content;
       reuse = typeof sent === 'string' ? (sent.split(CONTEXT_MARKER)[1] ?? '') : undefined;
-      versions = last.versions ?? [{ exchange: bare(last), messages: base.messages.slice(before) }];
+      versions = allVersions(last, base.messages.slice(before));
       base = { ...base, messages: base.messages.slice(0, before), exchanges: base.exchanges.slice(0, -1) };
       if (base.compaction && base.compaction.upTo > base.messages.length) {
         base = { ...base, compaction: undefined };
@@ -550,7 +583,13 @@ export class ChatStore {
       }, DRAW_MS);
     };
     const stopBeat = beat(() => this.running?.id ?? base.id, this.storage);
-    this.set({ live: [], editing: null, ...(opts.typed ? { input: '' } : {}), ...(retrying ? {} : { attached: [] }) });
+    this.set({
+      live: [],
+      ...(opts.typed ? { input: '' } : {}),
+      // What was in the composer before the edit comes back.
+      ...this.endEdit(),
+      ...(retrying ? {} : { attached: [] }),
+    });
     checkpoint([]);
 
     let kept: ChatMessage[];

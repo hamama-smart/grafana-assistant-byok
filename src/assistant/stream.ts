@@ -30,6 +30,8 @@ export interface AssistantTurn {
   content: string;
   /** The model's reasoning ("thinking"), if the model streams it. */
   reasoning: string;
+  /** It came as `reasoning_content`: such servers want it back with the conversation. */
+  returnReasoning?: boolean;
   toolCalls: ToolCall[];
   usage?: Usage;
   /** Why the model stopped ("stop", "tool_calls", "length"…); unset while streaming. */
@@ -95,13 +97,14 @@ export function applyChunk(turn: AssistantTurn, chunk: unknown): AssistantTurn {
   if (!delta) {
     return next;
   }
-  let { content, reasoning, toolCalls } = next;
+  let { content, reasoning, returnReasoning, toolCalls } = next;
   if (typeof delta.content === 'string') {
     content += delta.content;
   }
   const thought = delta.reasoning ?? delta.reasoning_content;
   if (typeof thought === 'string') {
     reasoning += thought;
+    returnReasoning ||= typeof delta.reasoning !== 'string';
   }
   for (const d of delta.tool_calls ?? []) {
     const index = d.index ?? indexOfCall(toolCalls, d);
@@ -118,7 +121,7 @@ export function applyChunk(turn: AssistantTurn, chunk: unknown): AssistantTurn {
     toolCalls = [...toolCalls];
     toolCalls[index] = merged;
   }
-  return { ...next, content, reasoning, toolCalls };
+  return { ...next, content, reasoning, ...(returnReasoning ? { returnReasoning } : {}), toolCalls };
 }
 
 /** Where a fragment without an index belongs: its call's id, else the call being streamed. */

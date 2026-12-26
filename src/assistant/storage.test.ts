@@ -149,6 +149,25 @@ describe('storage when full', () => {
     expect(loadConversations('alice', s).map((c) => c.title)).toContain('old');
   });
 
+  it('gives up the other answers of a conversation before other conversations', () => {
+    const s = new SmallStorage(3000) as unknown as Storage;
+    saveConversation('alice', big('older', 1), s);
+    const c = big('now', 2);
+    const version = {
+      exchange: { user: 'q', steps: [] },
+      messages: [{ role: 'user' as const, content: 'y'.repeat(2000) }],
+    };
+    const onFull = jest.fn();
+    saveConversation(
+      'alice',
+      { ...c, exchanges: [{ ...c.exchanges[0], versions: [version, version], version: 1 }] },
+      s,
+      onFull
+    );
+    expect(loadConversations('alice', s).map((x) => x.title)).toEqual(['now', 'older']);
+    expect(onFull).not.toHaveBeenCalled();
+  });
+
   it("doesn't throw when even one conversation doesn't fit", () => {
     const s = new SmallStorage(10) as unknown as Storage;
     expect(saveConversation('alice', big('huge', 1), s).map((c) => c.title)).toEqual(['huge']);

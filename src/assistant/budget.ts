@@ -71,7 +71,8 @@ function partsOf(m: ChatMessage): { text: number; context: number; toolResult: n
     out.text = estimateTokens(i === -1 ? content : content.slice(0, i));
     out.context = i === -1 ? 0 : estimateTokens(content.slice(i));
   } else if (m.role === 'assistant') {
-    out.text = estimateTokens(m.content) + (m.tool_calls ? estimateTokens(m.tool_calls) : 0);
+    out.text =
+      estimateTokens(m.content + (m.reasoning_content ?? '')) + (m.tool_calls ? estimateTokens(m.tool_calls) : 0);
   } else {
     out.text = estimateTokens(m.content);
   }
