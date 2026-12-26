@@ -16,7 +16,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/yogevm15/grafana-assistant-byok.git"
+    "url": "https://github.com/hamama-smart/grafana-assistant-byok.git"
   },
   "devDependencies": {
     "@grafana/eslint-config": "^10.0.2",

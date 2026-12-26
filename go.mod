@@ -1,4 +1,4 @@
-module github.com/yogevm15/grafana-assistant-byok
+module github.com/hamama-smart/grafana-assistant-byok
 
 go 1.27.3
 

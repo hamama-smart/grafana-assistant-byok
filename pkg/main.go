@@ -6,7 +6,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend/app"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 
-	"github.com/yogevm15/grafana-assistant-byok/pkg/plugin"
+	"github.com/hamama-smart/grafana-assistant-byok/pkg/plugin"
 )
 
 func main() {

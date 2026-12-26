@@ -24,6 +24,6 @@ Everything users send, and the data the assistant reads with tools, goes to the 
 
 ## Links
 
-- [Source and documentation](https://github.com/yogevm15/grafana-assistant-byok)
-- [What's implemented](https://github.com/yogevm15/grafana-assistant-byok/blob/main/docs/contract.md)
-- [Issues](https://github.com/yogevm15/grafana-assistant-byok/issues)
+- [Source and documentation](https://github.com/hamama-smart/grafana-assistant-byok)
+- [What's implemented](https://github.com/hamama-smart/grafana-assistant-byok/blob/main/docs/contract.md)
+- [Issues](https://github.com/hamama-smart/grafana-assistant-byok/issues)

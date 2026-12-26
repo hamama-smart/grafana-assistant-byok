@@ -13,11 +13,11 @@
     "description": "Unofficial Grafana Assistant replacement that uses your own model provider (BYOK). Not affiliated with Grafana Labs.",
     "author": {
       "name": "yogevm15",
-      "url": "https://github.com/yogevm15"
+      "url": "https://github.com/hamama-smart"
     },
     "links": [
-      { "name": "Source", "url": "https://github.com/yogevm15/grafana-assistant-byok" },
-      { "name": "License", "url": "https://github.com/yogevm15/grafana-assistant-byok/blob/main/LICENSE" }
+      { "name": "Source", "url": "https://github.com/hamama-smart/grafana-assistant-byok" },
+      { "name": "License", "url": "https://github.com/hamama-smart/grafana-assistant-byok/blob/main/LICENSE" }
     ],
     "logos": {
       "small": "img/logo.svg",

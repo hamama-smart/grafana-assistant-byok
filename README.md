@@ -61,7 +61,7 @@ What's implemented, and what only exists in Grafana Cloud, is listed in [`docs/c
 ## Install (Grafana 13.2+)
 
 ```sh
-GF_PLUGINS_PREINSTALL_SYNC=grafana-assistant-app@<version>@https://github.com/yogevm15/grafana-assistant-byok/releases/download/v<version>/grafana-assistant-app-<version>.zip,grafana-llm-app@<version>@<zip URL>
+GF_PLUGINS_PREINSTALL_SYNC=grafana-assistant-app@<version>@https://github.com/hamama-smart/grafana-assistant-byok/releases/download/v<version>/grafana-assistant-app-<version>.zip,grafana-llm-app@<version>@<zip URL>
 GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS=grafana-assistant-app,grafana-llm-app
 # The LLM app's MCP tools run as a managed service account; the second toggle lets the chat
 # open as a floating window (as in Grafana Cloud, and on phones) instead of a docked panel:
