@@ -119,7 +119,10 @@ func (l modelList) recommended(models []Model) []modelInfo {
 // price is the admin's price of a model, else the provider's.
 func (l modelList) price(m Model) price {
 	if m.PromptPrice != nil && m.CompletionPrice != nil {
-		return price{prompt: *m.PromptPrice / 1e6, completion: *m.CompletionPrice / 1e6, known: true}
+		return price{
+			prompt: *m.PromptPrice / 1e6, completion: *m.CompletionPrice / 1e6, known: true,
+			cached: *cmp.Or(m.CachedPrice, m.PromptPrice) / 1e6,
+		}
 	}
 	return l.byID[m.ID].price
 }
@@ -178,56 +181,85 @@ func listProviderModels(ctx context.Context, client *http.Client, baseURL, apiKe
 		return nil, fmt.Errorf("GET %s/models returned %d: %s", baseURL, res.StatusCode, providerMessage(res.Body))
 	}
 	var body struct {
-		Data []struct {
-			ID            string `json:"id"`
-			Name          string `json:"name"`
-			ContextLength int    `json:"context_length"`
-			TopProvider   struct {
-				ContextLength int `json:"context_length"`
-			} `json:"top_provider"`
-			Architecture struct {
-				InputModalities []string `json:"input_modalities"`
-			} `json:"architecture"`
-			SupportedParameters []string `json:"supported_parameters"`
-			Pricing             struct {
-				Prompt     string `json:"prompt"`
-				Completion string `json:"completion"`
-			} `json:"pricing"`
-		} `json:"data"`
+		Data []json.RawMessage `json:"data"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
 		return nil, fmt.Errorf("the provider's model list is not OpenAI-compatible: %w", err)
 	}
 	out := make([]providerModel, 0, len(body.Data))
-	for _, m := range body.Data {
-		n := m.ContextLength
-		if n == 0 {
-			n = m.TopProvider.ContextLength
+	for _, raw := range body.Data {
+		if m := readModel(raw); m.ID != "" {
+			out = append(out, m)
 		}
-		out = append(out, providerModel{
-			ID:              m.ID,
-			Name:            m.Name,
-			ContextLength:   n,
-			Vision:          slices.Contains(m.Architecture.InputModalities, "image"),
-			Reasoning:       slices.Contains(m.SupportedParameters, "reasoning"),
-			PromptPrice:     perMillion(m.Pricing.Prompt),
-			CompletionPrice: perMillion(m.Pricing.Completion),
-			price:           listPrice(m.Pricing.Prompt, m.Pricing.Completion),
-			parameters:      m.SupportedParameters,
-		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
+// readModel reads one model of the list. Only the ID is standard, so each
+// other field is left out if it isn't in the usual (OpenRouter's) form.
+func readModel(raw json.RawMessage) providerModel {
+	var m struct {
+		ID            string          `json:"id"`
+		Name          json.RawMessage `json:"name"`
+		ContextLength json.RawMessage `json:"context_length"`
+		TopProvider   json.RawMessage `json:"top_provider"`
+		Architecture  json.RawMessage `json:"architecture"`
+		Parameters    json.RawMessage `json:"supported_parameters"`
+		Pricing       json.RawMessage `json:"pricing"`
+	}
+	if json.Unmarshal(raw, &m) != nil {
+		return providerModel{}
+	}
+	top := decode[struct {
+		ContextLength int `json:"context_length"`
+	}](m.TopProvider)
+	architecture := decode[struct {
+		InputModalities []string `json:"input_modalities"`
+	}](m.Architecture)
+	// Per token, as text. Servers that send numbers mean other units, so those stay unknown.
+	pricing := decode[struct {
+		Prompt     string `json:"prompt"`
+		Completion string `json:"completion"`
+		Cached     string `json:"input_cache_read"`
+	}](m.Pricing)
+	name := decode[string](m.Name)
+	length := decode[int](m.ContextLength)
+	parameters := decode[[]string](m.Parameters)
+	return providerModel{
+		ID:              m.ID,
+		Name:            name,
+		ContextLength:   cmp.Or(length, top.ContextLength),
+		Vision:          slices.Contains(architecture.InputModalities, "image"),
+		Reasoning:       slices.Contains(parameters, "reasoning"),
+		PromptPrice:     perMillion(pricing.Prompt),
+		CompletionPrice: perMillion(pricing.Completion),
+		price:           listPrice(pricing.Prompt, pricing.Completion, pricing.Cached),
+		parameters:      parameters,
+	}
+}
+
+// decode returns the zero value for a missing or different one.
+func decode[T any](raw json.RawMessage) T {
+	var v, zero T
+	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil {
+		return zero
+	}
+	return v
+}
+
 // listPrice reads the prices per token; missing or variable ones (-1) are unknown.
-func listPrice(prompt, completion string) price {
+func listPrice(prompt, completion, cached string) price {
 	in, err1 := strconv.ParseFloat(prompt, 64)
 	out, err2 := strconv.ParseFloat(completion, 64)
 	if err1 != nil || err2 != nil || in < 0 || out < 0 {
 		return price{}
 	}
-	return price{prompt: in, completion: out, known: true}
+	hit, err := strconv.ParseFloat(cached, 64)
+	if err != nil || hit < 0 {
+		hit = in
+	}
+	return price{prompt: in, cached: hit, completion: out, known: true}
 }
 
 // perMillion turns a per-token price ("0.00000022") into USD per million tokens ("0.22").

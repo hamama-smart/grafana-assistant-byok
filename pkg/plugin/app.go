@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
@@ -32,6 +33,21 @@ var (
 // idleTimeout is how long the provider may send nothing before an answer is given up.
 const idleTimeout = 3 * time.Minute
 
+const (
+	// usageWait is how long to wait for the usage of a complete answer after the user left.
+	usageWait = 10 * time.Second
+	// reservedOutput is how many tokens an answer is expected to have at most,
+	// unless the request says so.
+	reservedOutput = 8000
+)
+
+// generationWaits are the pauses before each question about a stopped answer's cost.
+var generationWaits = []time.Duration{time.Second, 3 * time.Second, 6 * time.Second}
+
+// unknownPrice stands in for prices that vary (OpenRouter's automatic models),
+// when the cost never came. It's high, so stopping early is no way around a limit.
+var unknownPrice = price{prompt: 5e-6, cached: 5e-6, completion: 25e-6, known: true}
+
 // maxRequestBytes caps a chat request (long conversations with screenshots).
 const maxRequestBytes = 16 << 20
 
@@ -41,6 +57,8 @@ type App struct {
 	settings Settings
 	client   *http.Client
 	models   providerModels
+	// openRouter is set when the provider reports what each request cost.
+	openRouter bool
 }
 
 // NewApp creates an App from the instance settings.
@@ -52,7 +70,7 @@ func NewApp(_ context.Context, s backend.AppInstanceSettings) (instancemgmt.Inst
 	// No total timeout: long answers are fine as long as they keep coming (see idleTimeout).
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = idleTimeout
-	app := &App{settings: settings, client: &http.Client{Transport: transport}}
+	app := &App{settings: settings, client: &http.Client{Transport: transport}, openRouter: isOpenRouter(settings.ProviderURL)}
 	mux := http.NewServeMux()
 	app.routes(mux)
 	app.CallResourceHandler = httpadapter.New(mux)
@@ -127,7 +145,7 @@ func (a *App) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	list := a.offered(r.Context())
-	limit := a.settings.Limits.forUser(trackerFor(r.Context()).identify(r.Context(), user.Login))
+	limit := a.settings.Limits.forUser(identify(r, user))
 	out := map[string]any{}
 	models := list.recommended(a.settings.Models)
 	for _, m := range list.all {
@@ -340,7 +358,7 @@ func (a *App) offered(ctx context.Context) modelList {
 
 // costKnown reports whether requests to a model with this price can be counted
 // in dollars. OpenRouter reports the cost of each one.
-func (a *App) costKnown(p price) bool { return p.known || isOpenRouter(a.settings.ProviderURL) }
+func (a *App) costKnown(p price) bool { return p.known || a.openRouter }
 
 // unpriced returns the recommended models that users with a limit can't use,
 // because nobody knows what they cost.
@@ -399,24 +417,36 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	usage := trackerFor(r.Context())
-	id := usage.identify(r.Context(), user.Login)
+	id := identify(r, user)
 	limit := a.settings.Limits.forUser(id)
 	list, _ := a.models.known()
 	cost := list.price(model)
-	if limit != nil && *limit > 0 && !a.costKnown(cost) {
+	if limit != nil && *limit > 0 && !cost.known {
 		// Otherwise a model without a price would get around the limit.
-		if cost = a.offered(r.Context()).price(model); !cost.known {
+		cost = a.offered(r.Context()).price(model)
+		if !a.costKnown(cost) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"error": fmt.Sprintf("Nobody knows what %s costs, so it can't be used with a monthly limit. Pick another model, or ask a Grafana admin to enter its price.", cmp.Or(model.Label, model.ID)),
 				"code":  "unknown_cost",
 			})
 			return
 		}
+		if !cost.known {
+			cost = unknownPrice
+		}
 	}
 	estimate := estimateRequest(req, cost)
-	done, ok := usage.begin(r.Context(), id, limit, estimate)
-	if !ok {
+	reserved := estimate
+	reserved.Cost += float64(cmp.Or(max(req.MaxTokens, 0), reservedOutput)) * cost.completion
+	done, err := trackerFor(r.Context()).begin(r.Context(), id, limit, reserved)
+	switch {
+	case errors.Is(err, errLimitBusy):
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": "Your other answers are still being written, and may use up the rest of your monthly limit. Try again when they're done.",
+			"code":  "usage_busy", "status": http.StatusTooManyRequests, "retryAfter": 5,
+		})
+		return
+	case err != nil:
 		writeJSON(w, http.StatusPaymentRequired, map[string]any{
 			"error": limitMessage(*limit, time.Now()), "code": "usage_limit", "status": http.StatusPaymentRequired,
 		})
@@ -431,8 +461,18 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	payload, _ := json.Marshal(body)
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer cancel()
+	// Stopping the answer stops the provider. If the answer was complete, only
+	// its usage is still to come, and is waited for.
+	var finished atomic.Bool
+	defer context.AfterFunc(r.Context(), func() {
+		if finished.Load() {
+			time.AfterFunc(usageWait, cancel)
+		} else {
+			cancel()
+		}
+	})()
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.settings.ProviderURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -474,12 +514,27 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 	// Also when the user stops the answer halfway.
 	answered = true
 	defer func() {
-		if meter.cost != nil || cost.known {
+		if r.Context().Err() == nil && meter.nothing() {
+			done(Usage{})
+			return
+		}
+		if meter.cost != nil || (cost.known && !a.openRouter) {
 			done(meter.usage(estimate, cost))
 			return
 		}
-		// The answer must not wait for the price list.
-		go func() { done(meter.usage(estimate, a.offered(context.Background()).price(model))) }()
+		// The answer must not wait for these.
+		go func() {
+			if a.openRouter && meter.id != "" {
+				meter.cost = a.generationCost(meter.id)
+			}
+			list := a.offered(context.Background())
+			if p := list.price(model); p.known {
+				cost = p
+			} else if p := list.byID[meter.model].price; p.known {
+				cost = p
+			}
+			done(meter.usage(estimate, cost))
+		}()
 	}()
 	buf := make([]byte, 32<<10)
 	for {
@@ -487,11 +542,14 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 		watchdog.Reset(idleTimeout)
 		if n > 0 {
 			meter.Write(buf[:n])
-			if _, err := w.Write(buf[:n]); err != nil {
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
+			finished.Store(meter.finished)
+			if r.Context().Err() == nil {
+				if _, err := w.Write(buf[:n]); err != nil && !meter.finished {
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -506,6 +564,48 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// generationCost asks OpenRouter what a stopped answer cost. It knows a few
+// seconds later; nil if it doesn't.
+func (a *App) generationCost(id string) *float64 {
+	for _, wait := range generationWaits {
+		time.Sleep(wait)
+		if cost := a.askGenerationCost(id); cost != nil {
+			return cost
+		}
+	}
+	return nil
+}
+
+func (a *App) askGenerationCost(id string) *float64 {
+	ctx, cancel := context.WithTimeout(context.Background(), usageTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.settings.ProviderURL+"/generation?id="+url.QueryEscape(id), nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+a.settings.apiKey)
+	res, err := a.client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer res.Body.Close()
+	var body struct {
+		Data struct {
+			Cost     *float64 `json:"total_cost"`
+			IsBYOK   bool     `json:"is_byok"`
+			Upstream *float64 `json:"upstream_inference_cost"`
+		} `json:"data"`
+	}
+	if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&body) != nil || body.Data.Cost == nil {
+		return nil
+	}
+	cost := *body.Data.Cost
+	if body.Data.IsBYOK && body.Data.Upstream != nil {
+		cost += *body.Data.Upstream
+	}
+	return &cost
 }
 
 // validJSONOr returns b if it's valid JSON, otherwise b as a JSON string.

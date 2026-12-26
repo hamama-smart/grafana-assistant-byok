@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,21 +24,26 @@ const (
 	// Months kept in the storage: this one and the one before.
 	usageMonthsKept = 2
 	saveAttempts    = 5
+	// How long a writer's last batch is remembered, far longer than it retries one.
+	batchesKept = 7 * 24 * time.Hour
 )
 
 // grafanaStore keeps the usage in Grafana's own database: in the "user
 // storage" of the plugin's service account, which other users can't read or
 // change. Nothing has to be set up, and it survives a new container.
 type grafanaStore struct {
-	url, token, namespace string
-	client                *http.Client
+	url, token string
+	// org is whose usage this is.
+	org    int64
+	client *http.Client
 
-	mu   sync.Mutex
-	name string
+	mu sync.Mutex
+	// name and namespace of the object, once known.
+	name, namespace string
 }
 
 // storeFromContext returns nil when Grafana has no service account for the plugin.
-func storeFromContext(ctx context.Context, p backend.PluginContext) *grafanaStore {
+func storeFromContext(ctx context.Context, org int64) *grafanaStore {
 	cfg := backend.GrafanaConfigFromContext(ctx)
 	if cfg == nil {
 		return nil
@@ -50,15 +56,11 @@ func storeFromContext(ctx context.Context, p backend.PluginContext) *grafanaStor
 	if err != nil || token == "" {
 		return nil
 	}
-	namespace := p.Namespace
-	if namespace == "" {
-		namespace = "default"
-	}
-	return &grafanaStore{url: strings.TrimSuffix(appURL, "/"), token: token, namespace: namespace, client: &http.Client{Timeout: usageTimeout}}
+	return &grafanaStore{url: strings.TrimSuffix(appURL, "/"), token: token, org: org, client: &http.Client{Timeout: usageTimeout}}
 }
 
 func (s *grafanaStore) same(o *grafanaStore) bool {
-	return s.url == o.url && s.token == o.token && s.namespace == o.namespace
+	return s.url == o.url && s.token == o.token
 }
 
 type grafanaError struct {
@@ -103,17 +105,6 @@ func (s *grafanaStore) call(ctx context.Context, method, path string, body, out 
 	return json.NewDecoder(res.Body).Decode(out)
 }
 
-func (s *grafanaStore) userUID(ctx context.Context, login string) (string, error) {
-	var u struct {
-		UID string `json:"uid"`
-	}
-	err := s.call(ctx, http.MethodGet, "/api/users/lookup?loginOrEmail="+url.QueryEscape(login), nil, &u)
-	if hasStatus(err, http.StatusNotFound) {
-		return "", nil
-	}
-	return u.UID, err
-}
-
 // objectName is "<plugin>:<service account UID>"; Grafana accepts no other name.
 func (s *grafanaStore) objectName(ctx context.Context) (string, error) {
 	s.mu.Lock()
@@ -122,7 +113,8 @@ func (s *grafanaStore) objectName(ctx context.Context) (string, error) {
 		return s.name, nil
 	}
 	var me, account struct {
-		UID string `json:"uid"`
+		UID   string `json:"uid"`
+		OrgID int64  `json:"orgId"`
 	}
 	if err := s.call(ctx, http.MethodGet, "/api/user", nil, &me); err != nil {
 		return "", err
@@ -136,6 +128,12 @@ func (s *grafanaStore) objectName(ctx context.Context) (string, error) {
 			return "", err
 		}
 		id = account.UID
+	}
+	// The account belongs to one organization, whichever one it's used in, so
+	// every organization's usage is kept there.
+	s.namespace = "default"
+	if me.OrgID > 1 {
+		s.namespace = fmt.Sprintf("org-%d", me.OrgID)
 	}
 	s.name = pluginID + ":" + id
 	return s.name, nil
@@ -182,14 +180,23 @@ func (s *grafanaStore) get(ctx context.Context) (*storageObject, error) {
 	return &o, nil
 }
 
-func (o *storageObject) usage(month string) (map[string]Usage, error) {
-	out := map[string]Usage{}
-	if raw := o.Spec.Data[usageKeyPrefix+month]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &out); err != nil {
-			return nil, fmt.Errorf("the saved usage can't be read: %w", err)
+func (s *grafanaStore) usageKey(month string) string {
+	return fmt.Sprintf("%s%d-%s", usageKeyPrefix, s.org, month)
+}
+
+func (o *storageObject) read(key string, out any) error {
+	if raw := o.Spec.Data[key]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), out); err != nil {
+			return fmt.Errorf("the saved usage can't be read: %w", err)
 		}
 	}
-	return out, nil
+	return nil
+}
+
+func (o *storageObject) write(key string, v any) error {
+	raw, err := json.Marshal(v)
+	o.Spec.Data[key] = string(raw)
+	return err
 }
 
 func (s *grafanaStore) load(ctx context.Context, month string) (map[string]Usage, error) {
@@ -197,28 +204,41 @@ func (s *grafanaStore) load(ctx context.Context, month string) (map[string]Usage
 	if err != nil {
 		return nil, err
 	}
-	return o.usage(month)
+	usage := map[string]Usage{}
+	return usage, o.read(s.usageKey(month), &usage)
 }
 
-func (s *grafanaStore) add(ctx context.Context, month string, d map[string]Usage) (map[string]Usage, error) {
+// savedBatch is the last batch of one writer.
+type savedBatch struct {
+	Number int64     `json:"n"`
+	At     time.Time `json:"at"`
+}
+
+func (s *grafanaStore) add(ctx context.Context, b usageBatch) (map[string]Usage, error) {
+	key, batchesKey := s.usageKey(b.month), fmt.Sprintf("batches-%d", s.org)
 	for attempt := 1; ; attempt++ {
 		o, err := s.get(ctx)
 		if err != nil {
 			return nil, err
 		}
-		usage, err := o.usage(month)
-		if err != nil {
+		usage, batches := map[string]Usage{}, map[string]savedBatch{}
+		if err := errors.Join(o.read(key, &usage), o.read(batchesKey, &batches)); err != nil {
 			return nil, err
 		}
-		for k, x := range d {
+		if batches[b.writer].Number >= b.number {
+			// Saved by an earlier try whose answer got lost.
+			return usage, nil
+		}
+		for k, x := range b.usage {
 			usage[k] = usage[k].plus(x)
 		}
-		raw, err := json.Marshal(usage)
-		if err != nil {
+		now := time.Now().UTC()
+		maps.DeleteFunc(batches, func(_ string, x savedBatch) bool { return now.Sub(x.At) > batchesKept })
+		batches[b.writer] = savedBatch{b.number, now}
+		if err := errors.Join(o.write(key, usage), o.write(batchesKey, batches)); err != nil {
 			return nil, err
 		}
-		o.Spec.Data[usageKeyPrefix+month] = string(raw)
-		dropOldMonths(o.Spec.Data, month)
+		dropOldMonths(o.Spec.Data, b.month)
 		method, path := http.MethodPost, s.path()
 		if o.Metadata.ResourceVersion != "" {
 			method, path = http.MethodPut, path+"/"+url.PathEscape(o.Metadata.Name)
@@ -240,9 +260,9 @@ func dropOldMonths(data map[string]string, month string) {
 	if err != nil {
 		return
 	}
-	oldest := usageKeyPrefix + monthOf(t.AddDate(0, 1-usageMonthsKept, 0))
+	oldest := monthOf(t.AddDate(0, 1-usageMonthsKept, 0))
 	for k := range data {
-		if strings.HasPrefix(k, usageKeyPrefix) && k < oldest {
+		if strings.HasPrefix(k, usageKeyPrefix) && k[max(0, len(k)-len(oldest)):] < oldest {
 			delete(data, k)
 		}
 	}

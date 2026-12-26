@@ -25,6 +25,8 @@ type Model struct {
 	// Prices in dollars per million tokens, for providers that don't say; nil = ask the provider.
 	PromptPrice     *float64 `json:"promptPrice,omitempty"`
 	CompletionPrice *float64 `json:"completionPrice,omitempty"`
+	// CachedPrice is for repeated input, which many providers charge less for; nil = PromptPrice.
+	CachedPrice *float64 `json:"cachedPrice,omitempty"`
 }
 
 // Rule is one organization rule. Disabled rules are kept but not used.

@@ -16,7 +16,8 @@ type Limits struct {
 // UserLimit is one user's own monthly limit.
 type UserLimit struct {
 	// UID is the user's permanent ID. Users can change their login themselves,
-	// so it only counts when there's no UID (settings written by hand).
+	// so it only counts when the UID is missing here (settings written by hand)
+	// or unknown for the user.
 	UID   string `json:"uid"`
 	Login string `json:"login"`
 	// Limit is nil for no limit; 0 keeps the user from using the assistant.
@@ -31,7 +32,7 @@ func (l Limits) forUser(u userID) *float64 {
 		}
 	}
 	for _, x := range l.Users {
-		if x.UID == "" && x.Login != "" && x.Login == u.Login {
+		if (x.UID == "" || u.UID == "") && x.Login != "" && x.Login == u.Login {
 			return x.Limit
 		}
 	}

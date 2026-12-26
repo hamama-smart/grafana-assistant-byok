@@ -17,6 +17,8 @@ const (
 // price is a model's price in dollars per token.
 type price struct {
 	prompt, completion float64
+	// cached is for prompt tokens the provider had seen before; the same as prompt if nobody said.
+	cached float64
 	// known tells a free model from one whose price nobody said.
 	known bool
 }
@@ -28,8 +30,15 @@ type streamMeter struct {
 	chars    int
 	reported bool
 	prompt   int64
+	cached   int64
 	output   int64
 	cost     *float64
+	// id is the provider's ID of the answer.
+	id string
+	// model is the one that answered, which an automatic model picked itself.
+	model string
+	// finished is set once the answer is complete; only the usage may follow.
+	finished bool
 }
 
 func (m *streamMeter) Write(b []byte) {
@@ -57,8 +66,11 @@ func (m *streamMeter) event(line []byte) {
 		return
 	}
 	var e struct {
+		ID      string `json:"id"`
+		Model   string `json:"model"`
 		Choices []struct {
-			Delta struct {
+			FinishReason string `json:"finish_reason"`
+			Delta        struct {
 				Content          string `json:"content"`
 				Reasoning        string `json:"reasoning"`
 				ReasoningContent string `json:"reasoning_content"`
@@ -71,11 +83,16 @@ func (m *streamMeter) event(line []byte) {
 			} `json:"delta"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens     int64    `json:"prompt_tokens"`
-			CompletionTokens int64    `json:"completion_tokens"`
-			Cost             *float64 `json:"cost"`
-			IsBYOK           bool     `json:"is_byok"`
-			CostDetails      struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+			PromptDetails    struct {
+				Cached int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			// DeepSeek's name for it.
+			CacheHits   int64    `json:"prompt_cache_hit_tokens"`
+			Cost        *float64 `json:"cost"`
+			IsBYOK      bool     `json:"is_byok"`
+			CostDetails struct {
 				Upstream *float64 `json:"upstream_inference_cost"`
 			} `json:"cost_details"`
 		} `json:"usage"`
@@ -83,8 +100,15 @@ func (m *streamMeter) event(line []byte) {
 	if json.Unmarshal(bytes.TrimSpace(data), &e) != nil {
 		return
 	}
+	if e.ID != "" {
+		m.id = e.ID
+	}
+	if e.Model != "" {
+		m.model = e.Model
+	}
 	for _, c := range e.Choices {
 		d := c.Delta
+		m.finished = m.finished || c.FinishReason != ""
 		m.chars += utf8.RuneCountInString(d.Content) + utf8.RuneCountInString(d.Reasoning) + utf8.RuneCountInString(d.ReasoningContent)
 		for _, t := range d.ToolCalls {
 			m.chars += len(t.Function.Name) + len(t.Function.Arguments)
@@ -93,6 +117,7 @@ func (m *streamMeter) event(line []byte) {
 	if u := e.Usage; u != nil {
 		// Some servers send running totals; the last one counts.
 		m.reported, m.prompt, m.output = true, u.PromptTokens, u.CompletionTokens
+		m.cached = min(max(u.PromptDetails.Cached, u.CacheHits), u.PromptTokens)
 		if u.Cost != nil {
 			cost := *u.Cost
 			if u.IsBYOK && u.CostDetails.Upstream != nil {
@@ -103,6 +128,10 @@ func (m *streamMeter) event(line []byte) {
 		}
 	}
 }
+
+// nothing reports whether a stream that ended by itself had no answer: the
+// provider failed before it did any work.
+func (m *streamMeter) nothing() bool { return m.chars == 0 && !m.reported && !m.finished }
 
 // usage returns what the request used. Without the provider's numbers (the
 // user stopped the answer, or the server doesn't send them) it's an estimate.
@@ -115,7 +144,7 @@ func (m *streamMeter) usage(estimate Usage, p price) Usage {
 	if m.cost != nil {
 		out.Cost = *m.cost
 	} else {
-		out.Cost = float64(prompt)*p.prompt + float64(output)*p.completion
+		out.Cost = float64(prompt-m.cached)*p.prompt + float64(m.cached)*p.cached + float64(output)*p.completion
 	}
 	return out
 }
