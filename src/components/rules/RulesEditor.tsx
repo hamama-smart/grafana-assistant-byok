@@ -3,6 +3,7 @@ import { css, cx } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
 import { Button, IconButton, Stack, Switch, Text, TextArea, useStyles2 } from '@grafana/ui';
 import { Rule, cleanRules, newRuleId, sameRules } from '../../assistant/rules';
+import { errorText } from '../errorText';
 
 interface Props {
   rules: Rule[];
@@ -79,7 +80,7 @@ export function RulesEditor({
       setState({ saved: true });
       setTimeout(() => setState((s) => (s.saved ? {} : s)), 2000);
     } catch (e) {
-      setState({ error: e instanceof Error ? e.message : String(e) });
+      setState({ error: errorText(e) });
     }
   };
 

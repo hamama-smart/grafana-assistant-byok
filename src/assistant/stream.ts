@@ -32,6 +32,8 @@ export interface AssistantTurn {
   reasoning: string;
   toolCalls: ToolCall[];
   usage?: Usage;
+  /** Why the model stopped ("stop", "tool_calls", "length"…); unset while streaming. */
+  finishReason?: string;
 }
 
 interface ToolCallDelta {
@@ -43,12 +45,15 @@ interface ToolCallDelta {
 
 interface Delta {
   content?: string | null;
+  /** OpenRouter's name for the model's reasoning. */
   reasoning?: string | null;
+  /** The same from DeepSeek, vLLM and others. */
+  reasoning_content?: string | null;
   tool_calls?: ToolCallDelta[];
 }
 
 interface Chunk {
-  choices?: Array<{ delta?: Delta }>;
+  choices?: Array<{ delta?: Delta; finish_reason?: string | null }>;
   usage?: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -82,6 +87,10 @@ export function applyChunk(turn: AssistantTurn, chunk: unknown): AssistantTurn {
       },
     };
   }
+  const finishReason = c?.choices?.[0]?.finish_reason;
+  if (finishReason) {
+    next = { ...next, finishReason };
+  }
   const delta = c?.choices?.[0]?.delta;
   if (!delta) {
     return next;
@@ -90,11 +99,12 @@ export function applyChunk(turn: AssistantTurn, chunk: unknown): AssistantTurn {
   if (typeof delta.content === 'string') {
     content += delta.content;
   }
-  if (typeof delta.reasoning === 'string') {
-    reasoning += delta.reasoning;
+  const thought = delta.reasoning ?? delta.reasoning_content;
+  if (typeof thought === 'string') {
+    reasoning += thought;
   }
   for (const d of delta.tool_calls ?? []) {
-    const index = d.index ?? toolCalls.length;
+    const index = d.index ?? indexOfCall(toolCalls, d);
     const existing = toolCalls[index];
     const merged: ToolCall = {
       id: d.id ?? existing?.id ?? '',
@@ -109,6 +119,28 @@ export function applyChunk(turn: AssistantTurn, chunk: unknown): AssistantTurn {
     toolCalls[index] = merged;
   }
   return { ...next, content, reasoning, toolCalls };
+}
+
+/** Where a fragment without an index belongs: its call's id, else the call being streamed. */
+function indexOfCall(calls: ToolCall[], d: ToolCallDelta): number {
+  if (d.id) {
+    const known = calls.findIndex((c) => c?.id === d.id);
+    return known === -1 ? calls.length : known;
+  }
+  return Math.max(0, calls.length - 1);
+}
+
+/** Whether a call's arguments can be run: empty or a complete JSON object (a cut-off call isn't). */
+export function argumentsComplete(raw: string): boolean {
+  if (!raw.trim()) {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
 }
 
 /** Parses tool call arguments, treating empty or invalid JSON as no arguments. */

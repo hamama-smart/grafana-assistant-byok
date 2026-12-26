@@ -1,16 +1,22 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { css, cx, keyframes } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
-import { Button, Alert, Icon, IconButton, Tooltip, useStyles2 } from '@grafana/ui';
+import { Alert, Button, ErrorBoundary, Icon, IconButton, LinkButton, Tooltip, useStyles2 } from '@grafana/ui';
 import type { Step } from '../../assistant/agent';
+import type { ChartSpec } from '../../assistant/chart';
 import { contextIcon, contextLabel } from '../../assistant/context';
 import type { Exchange } from '../../assistant/storage';
-import { RichText } from './Markdown';
+import { PLUGIN_ID } from '../../constants';
+import { STOPPED } from '../../state/chatStore';
+import { ChartCard } from './ChartCard';
+import { useCopy } from './clipboard';
+import { QueriedDatasources, RichText } from './Markdown';
 import { ActivityItem, ToolActivity } from './ToolActivity';
 
 type Block =
   | { kind: 'text'; text: string }
   | { kind: 'thinking'; text: string; durationMs?: number; live: boolean }
+  | { kind: 'chart'; id: string; spec: ChartSpec }
   | { kind: 'activity'; items: ActivityItem[] };
 
 /**
@@ -22,7 +28,10 @@ export function group(steps: Step[], streaming: boolean): Block[] {
   const out: Block[] = [];
   steps.forEach((s, i) => {
     const last = out[out.length - 1];
-    if (s.kind === 'tool') {
+    if (s.kind === 'tool' && s.chart) {
+      // The chart stands on its own in the answer; a thought before it stays a line of its own.
+      out.push({ kind: 'chart', id: s.id, spec: s.chart });
+    } else if (s.kind === 'tool') {
       if (last?.kind === 'activity') {
         last.items.push(s);
       } else if (last?.kind === 'thinking') {
@@ -58,6 +67,21 @@ export function group(steps: Step[], streaming: boolean): Block[] {
   return out;
 }
 
+/** The data sources an answer queried, the last one first. */
+export function queriedDatasources(steps: Step[]): string {
+  const uids: string[] = [];
+  for (const s of steps) {
+    if (s.kind !== 'tool') {
+      continue;
+    }
+    const uid = s.chart?.datasource.uid ?? s.args.match(/"(?:datasource_?uid)"\s*:\s*"([\w-]+)"/i)?.[1];
+    if (uid) {
+      uids.unshift(uid);
+    }
+  }
+  return [...new Set(uids)].join(' ');
+}
+
 function answerText(steps: Step[]): string {
   return steps
     .filter((s): s is Extract<Step, { kind: 'text' }> => s.kind === 'text')
@@ -89,17 +113,13 @@ function Thinking({ text, durationMs, live }: { text: string; durationMs?: numbe
 }
 
 function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
+  const [state, copy] = useCopy();
   return (
     <IconButton
-      name={copied ? 'check' : 'copy'}
+      name={state === 'copied' ? 'check' : state === 'failed' ? 'exclamation-triangle' : 'copy'}
       size="sm"
-      tooltip={copied ? 'Copied' : 'Copy answer'}
-      onClick={() => {
-        navigator.clipboard?.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }}
+      tooltip={state === 'copied' ? 'Copied' : state === 'failed' ? 'Couldn’t copy' : 'Copy answer'}
+      onClick={() => copy(text)}
     />
   );
 }
@@ -150,49 +170,155 @@ function usageDetails(exchange: Exchange): string {
   return lines.filter(Boolean).join('\n');
 }
 
+export interface ExchangeActions {
+  /** Asks the last message again. */
+  retry: () => void;
+  /** Goes on with an answer that stopped before it was finished. */
+  proceed: () => void;
+  edit: () => void;
+  showVersion: (index: number) => void;
+}
+
 interface Props {
   exchange: Exchange;
   /** Steps streaming in for this exchange, if it's the one being answered. */
   live: Step[] | null;
+  /** The provider is busy and is asked again soon. */
+  notice?: string | null;
   isLast: boolean;
+  /** Another browser tab is writing this answer. */
+  elsewhere?: boolean;
+  /** Another answer is being written, so nothing can be sent. */
   busy: boolean;
-  onRetry: () => void;
-  /** Continues an answer that stopped at the tool call limit. */
-  onContinue?: () => void;
-  onEdit?: () => void;
+  isAdmin?: boolean;
+  actions: ExchangeActions;
   modelLabel?: string;
   components?: Record<string, React.ComponentType<Record<string, unknown>>>;
 }
 
-export function ExchangeView({
+/** Errors only an admin can do something about, on the configuration page. */
+const NEEDS_ADMIN = /API key|out of credit|provider URL|doesn't know this model/;
+
+/** What went wrong with an answer, and what to do about it. */
+function Outcome({
+  exchange,
+  isLast,
+  elsewhere,
+  busy,
+  isAdmin,
+  actions,
+}: Omit<Props, 'live' | 'components' | 'modelLabel'>) {
+  const styles = useStyles2(getStyles);
+  const stopped = exchange.error === STOPPED;
+  const message = exchange.pending
+    ? elsewhere
+      ? 'This answer is being written in another tab.'
+      : 'This answer was interrupted.'
+    : stopped
+      ? 'You stopped this answer.'
+      : exchange.error
+        ? exchange.error
+        : exchange.cutOff
+          ? 'The answer reached the model’s output limit.'
+          : exchange.limitReached
+            ? 'The answer reached the limit of steps.'
+            : null;
+  if (!message) {
+    return null;
+  }
+  const failed = Boolean(exchange.error) && !stopped;
+  const started = exchange.steps.length > 0;
+  return (
+    <Alert title="" severity={failed ? 'error' : 'info'} className={styles.alert}>
+      <div className={styles.outcome}>
+        <span dir="auto">{message}</span>
+        {isLast && !elsewhere && (
+          <div className={styles.outcomeActions}>
+            {started && (
+              <Button size="sm" variant="secondary" icon="play" disabled={busy} onClick={actions.proceed}>
+                Continue
+              </Button>
+            )}
+            {(failed || stopped || exchange.pending) && (
+              <Button size="sm" variant="secondary" icon="sync" disabled={busy} onClick={actions.retry}>
+                Try again
+              </Button>
+            )}
+            {failed && isAdmin && NEEDS_ADMIN.test(message) && (
+              <LinkButton size="sm" variant="secondary" icon="cog" href={`/plugins/${PLUGIN_ID}`}>
+                Open configuration
+              </LinkButton>
+            )}
+          </div>
+        )}
+      </div>
+    </Alert>
+  );
+}
+
+/**
+ * One message with its answer. Memoized: only the one being answered draws again
+ * while it streams. An answer that can't be drawn doesn't take the others with it.
+ */
+export const ExchangeView = React.memo(function ExchangeView(props: Props) {
+  return (
+    <ErrorBoundary dependencies={[props.exchange]}>
+      {({ error }) =>
+        error ? (
+          <Alert title="This answer could not be shown" severity="warning">
+            {error.message}
+          </Alert>
+        ) : (
+          <ExchangeBody {...props} />
+        )
+      }
+    </ErrorBoundary>
+  );
+});
+
+function ExchangeBody({
   exchange,
   live,
+  notice,
   isLast,
+  elsewhere,
   busy,
-  onRetry,
-  onContinue,
-  onEdit,
+  isAdmin,
+  actions,
   modelLabel,
   components,
 }: Props) {
   const styles = useStyles2(getStyles);
-  const steps = live ?? exchange.steps;
   const streaming = live !== null;
-  const blocks = group(steps, streaming);
+  const steps = live ?? exchange.steps;
+  const blocks = useMemo(() => group(steps, streaming), [steps, streaming]);
   const answer = answerText(steps);
+  const queried = useMemo(() => queriedDatasources(steps), [steps]);
   const last = blocks[blocks.length - 1];
-  const waiting =
-    streaming &&
-    (blocks.length === 0 || (last.kind === 'activity' && !last.items.some((x) => x.kind === 'thinking' && x.live)));
+  // A running tool or live thought shows its own progress; between them, the dots do.
+  const showsProgress =
+    last?.kind === 'text' ||
+    (last?.kind === 'thinking' && last.live) ||
+    (last?.kind === 'activity' && last.items.some((x) => (x.kind === 'thinking' ? x.live : x.status === 'running')));
+  const waiting = streaming && (notice || !showsProgress);
   const usage = formatUsage(exchange, modelLabel);
+  const total = Math.max(exchange.versions?.length ?? 0, (exchange.version ?? 0) + 1);
+  const version = exchange.version ?? 0;
 
   return (
-    <div className={styles.exchange}>
+    <article className={styles.exchange}>
       <div className={styles.userRow}>
-        {isLast && !busy && onEdit && (
-          <IconButton className={styles.editButton} name="pen" size="sm" tooltip="Edit and resend" onClick={onEdit} />
+        {isLast && !busy && (
+          <IconButton
+            className={styles.editButton}
+            name="pen"
+            size="sm"
+            tooltip="Edit and ask again"
+            onClick={actions.edit}
+          />
         )}
         <div className={styles.user}>
+          <span className="sr-only">You</span>
           {(Boolean(exchange.context) || Boolean(exchange.attachments?.length)) && (
             <div className={styles.userContext}>
               {exchange.context && (
@@ -215,48 +341,82 @@ export function ExchangeView({
       </div>
 
       <div className={styles.assistant}>
-        {blocks.map((b, i) =>
-          b.kind === 'activity' ? (
-            <ToolActivity key={i} items={b.items} streaming={streaming} />
-          ) : b.kind === 'thinking' ? (
-            <Thinking key={i} text={b.text} durationMs={b.durationMs} live={b.live} />
-          ) : (
-            <RichText key={i} text={b.text} components={components} />
-          )
-        )}
+        <span className="sr-only">Assistant</span>
+        <QueriedDatasources.Provider value={queried}>
+          {blocks.map((b, i) =>
+            b.kind === 'activity' ? (
+              <ToolActivity key={i} items={b.items} live={streaming && i === blocks.length - 1} />
+            ) : b.kind === 'chart' ? (
+              <ChartCard key={b.id || i} spec={b.spec} />
+            ) : b.kind === 'thinking' ? (
+              <Thinking key={i} text={b.text} durationMs={b.durationMs} live={b.live} />
+            ) : (
+              <RichText key={i} text={b.text} components={components} />
+            )
+          )}
+        </QueriedDatasources.Provider>
         {waiting && (
-          <div className={styles.waiting} aria-live="polite">
+          <div className={styles.waiting}>
             <span className={styles.dots}>
               <span />
               <span />
               <span />
             </span>
-            {blocks.length === 0 ? 'Thinking…' : 'Working…'}
+            {notice ?? (blocks.length === 0 ? 'Thinking…' : 'Working…')}
           </div>
-        )}
-        {exchange.error && (
-          <Alert title="" severity={exchange.error === 'Stopped.' ? 'info' : 'error'} className={styles.alert}>
-            {exchange.error === 'Stopped.' ? 'You stopped this reply.' : exchange.error}
-          </Alert>
         )}
         {!streaming && (
-          <div className={styles.actions}>
-            {answer && <CopyButton text={answer} />}
-            {isLast && <IconButton name="sync" size="sm" tooltip="Regenerate" disabled={busy} onClick={onRetry} />}
-            {isLast && exchange.limitReached && onContinue && (
-              <Button size="sm" variant="secondary" icon="play" disabled={busy} onClick={onContinue}>
-                Continue
-              </Button>
-            )}
-            {usage && (
-              <Tooltip content={<div style={{ whiteSpace: 'pre-line' }}>{usageDetails(exchange)}</div>}>
-                <span className={styles.usage}>{usage}</span>
-              </Tooltip>
-            )}
-          </div>
+          <>
+            <Outcome
+              exchange={exchange}
+              isLast={isLast}
+              elsewhere={elsewhere}
+              busy={busy}
+              isAdmin={isAdmin}
+              actions={actions}
+            />
+            <div className={styles.actions}>
+              {answer && <CopyButton text={answer} />}
+              {isLast && !exchange.error && !exchange.pending && (
+                <IconButton
+                  name="sync"
+                  size="sm"
+                  tooltip="Answer again (this answer is kept)"
+                  disabled={busy}
+                  onClick={actions.retry}
+                />
+              )}
+              {isLast && total > 1 && (
+                <span className={styles.versions}>
+                  <IconButton
+                    name="angle-left"
+                    size="sm"
+                    tooltip="Previous answer"
+                    disabled={busy || version === 0}
+                    onClick={() => actions.showVersion(version - 1)}
+                  />
+                  {version + 1}/{total}
+                  <IconButton
+                    name="angle-right"
+                    size="sm"
+                    tooltip="Next answer"
+                    disabled={busy || version >= total - 1}
+                    onClick={() => actions.showVersion(version + 1)}
+                  />
+                </span>
+              )}
+              {usage && (
+                <Tooltip content={<div style={{ whiteSpace: 'pre-line' }}>{usageDetails(exchange)}</div>}>
+                  <button type="button" className={styles.usage}>
+                    {usage}
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+          </>
         )}
       </div>
-    </div>
+    </article>
   );
 }
 
@@ -275,7 +435,12 @@ const getStyles = (theme: GrafanaTheme2) => ({
     gap: theme.spacing(0.5),
     '&:hover button': { opacity: 1 },
   }),
-  editButton: css({ opacity: 0, transition: 'opacity 0.15s' }),
+  editButton: css({
+    opacity: 0,
+    transition: 'opacity 0.15s',
+    '&:focus-visible': { opacity: 1 },
+    '@media (hover: none)': { opacity: 1 },
+  }),
   user: css({
     maxWidth: '85%',
     padding: theme.spacing(1, 1.5),
@@ -293,7 +458,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     marginBottom: theme.spacing(0.5),
   }),
   userContextItem: css({ display: 'inline-flex', alignItems: 'center', gap: 4 }),
-  userText: css({ whiteSpace: 'pre-wrap', overflowWrap: 'break-word' }),
+  userText: css({ whiteSpace: 'pre-wrap', overflowWrap: 'break-word', unicodeBidi: 'plaintext' }),
   assistant: css({ display: 'flex', flexDirection: 'column', gap: theme.spacing(1), minWidth: 0 }),
   thinking: css({ fontSize: theme.typography.bodySmall.fontSize, color: theme.colors.text.secondary }),
   thinkingHeader: css({
@@ -314,12 +479,14 @@ const getStyles = (theme: GrafanaTheme2) => ({
     backgroundClip: 'text',
     color: 'transparent',
     animation: `${shimmer} 2s linear infinite`,
+    '@media (prefers-reduced-motion: reduce)': { animation: 'none' },
   }),
   thinkingBody: css({
     marginTop: theme.spacing(0.5),
     paddingInlineStart: theme.spacing(1.5),
     borderInlineStart: `2px solid ${theme.colors.border.weak}`,
     whiteSpace: 'pre-wrap',
+    unicodeBidi: 'plaintext',
     maxHeight: 240,
     overflowY: 'auto',
   }),
@@ -344,10 +511,31 @@ const getStyles = (theme: GrafanaTheme2) => ({
     '& span:nth-of-type(3)': { animationDelay: '0.3s' },
   }),
   alert: css({ marginBottom: 0 }),
+  outcome: css({
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: theme.spacing(1),
+    '& > span': { flex: '1 1 200px', overflowWrap: 'anywhere' },
+  }),
+  outcomeActions: css({ display: 'flex', flexWrap: 'wrap', gap: theme.spacing(1) }),
+  versions: css({
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: theme.spacing(0.25),
+    fontSize: theme.typography.bodySmall.fontSize,
+    fontVariantNumeric: 'tabular-nums',
+  }),
   actions: css({ display: 'flex', alignItems: 'center', gap: theme.spacing(0.5), color: theme.colors.text.secondary }),
   usage: css({
     marginInlineStart: theme.spacing(0.5),
+    padding: 0,
+    border: 'none',
+    background: 'none',
+    textAlign: 'start',
     fontSize: theme.typography.bodySmall.fontSize,
-    color: theme.colors.text.disabled,
+    color: theme.colors.text.secondary,
+    cursor: 'help',
   }),
 });

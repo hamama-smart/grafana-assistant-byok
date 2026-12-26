@@ -2,7 +2,8 @@
 // results back, until it answers in text or the round limit is reached.
 // Transport (model streaming, tool calls) is injected so it can be tested.
 
-import { AssistantTurn, ToolCall, Usage, parseArguments } from './stream';
+import type { ChartSpec } from './chart';
+import { AssistantTurn, ToolCall, Usage, argumentsComplete, parseArguments } from './stream';
 
 /** Multimodal user content (OpenAI format), used for screenshots. */
 export type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
@@ -20,6 +21,8 @@ export interface ToolResult {
   image?: string;
   /** Replaces `text` in the saved conversation when an image was sent (images aren't kept). */
   historyText?: string;
+  /** A chart to show the user in the conversation. */
+  chart?: ChartSpec;
 }
 
 export interface AgentDeps {
@@ -31,6 +34,8 @@ export interface AgentDeps {
     opts?: { noTools?: boolean }
   ) => Promise<AssistantTurn>;
   callTool: (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<ToolResult>;
+  /** Calls that only read may run at the same time; anything touching the screen runs in order. */
+  canRunTogether?: (name: string) => boolean;
   /** Called after each tool call (e.g. to open a dashboard the tool created). */
   afterTool?: (name: string, result: ToolResult) => void;
 }
@@ -47,6 +52,7 @@ export type Step =
       status: 'running' | 'done' | 'error';
       result?: string;
       image?: string;
+      chart?: ChartSpec;
     };
 
 export interface AgentResult {
@@ -54,6 +60,23 @@ export interface AgentResult {
   usage: Usage;
   /** The answer stopped at the tool call limit (the user can continue). */
   limitReached?: boolean;
+  /** The answer hit the model's output limit (the user can continue). */
+  cutOff?: boolean;
+}
+
+/**
+ * Thrown when an answer fails partway. `added` is what the conversation keeps,
+ * as for a stopped answer, so the next message can build on the work done.
+ */
+export class FailedError extends Error {
+  constructor(
+    message: string,
+    readonly added: ChatMessage[],
+    readonly usage: Usage
+  ) {
+    super(message);
+    this.name = 'FailedError';
+  }
 }
 
 /**
@@ -72,8 +95,39 @@ export class StoppedError extends Error {
 }
 
 export const STOPPED_NOTE = '[The user stopped this answer here.]';
+export const INTERRUPTED_NOTE = '[This answer was interrupted here, before it was finished.]';
+export const EMPTY_ANSWER = 'The model returned an empty answer.';
+
+/**
+ * Closes an unfinished answer so the conversation stays valid: every tool call
+ * gets a result, and the note says why the answer ends there.
+ */
+export function closeAnswer(added: ChatMessage[], partial: string, note: string, notRun: string): ChatMessage[] {
+  const answered = new Set(added.flatMap((m) => (m.role === 'tool' ? [m.tool_call_id] : [])));
+  const out: ChatMessage[] = [];
+  let open: ToolCall[] = [];
+  const settle = () => {
+    for (const c of open) {
+      out.push({ role: 'tool', tool_call_id: c.id, content: notRun });
+    }
+    open = [];
+  };
+  for (const m of added) {
+    if (m.role !== 'tool') {
+      settle();
+    }
+    out.push(m);
+    if (m.role === 'assistant') {
+      open = (m.tool_calls ?? []).filter((c) => !answered.has(c.id));
+    }
+  }
+  settle();
+  out.push({ role: 'assistant', content: partial ? `${partial}\n\n${note}` : note });
+  return out;
+}
 
 export const MAX_TOOL_ROUNDS = 50;
+const MAX_PARALLEL = 5;
 /** After this many identical calls (same tool and arguments) in one answer, the model is told to stop repeating. */
 export const REPEAT_LIMIT = 3;
 const LIMIT_NOTE =
@@ -117,7 +171,9 @@ export async function runAgent(
   deps: AgentDeps,
   onSteps: (steps: Step[]) => void,
   signal: AbortSignal,
-  now: () => number = Date.now
+  now: () => number = Date.now,
+  /** Called after each finished round with the messages so far (to save them). */
+  onRound?: (added: ChatMessage[]) => void
 ): Promise<AgentResult> {
   // `added` is what the conversation keeps; `wire` is what the model gets in
   // this run, the same plus images (too large to keep in history).
@@ -136,23 +192,13 @@ export async function runAgent(
   try {
     return await loop();
   } catch (e) {
-    if (!signal.aborted) {
-      throw e;
+    if (signal.aborted) {
+      const note = 'Not run: the user stopped the answer.';
+      throw new StoppedError(closeAnswer(added, partial, STOPPED_NOTE, note), usage);
     }
-    // Tool calls without a result would make the history invalid.
-    const answered = new Set(added.flatMap((m) => (m.role === 'tool' ? [m.tool_call_id] : [])));
-    const stopped = [...added];
-    for (const m of added) {
-      if (m.role === 'assistant') {
-        for (const c of m.tool_calls ?? []) {
-          if (!answered.has(c.id)) {
-            stopped.push({ role: 'tool', tool_call_id: c.id, content: 'Not run: the user stopped the answer.' });
-          }
-        }
-      }
-    }
-    stopped.push({ role: 'assistant', content: partial ? `${partial}\n\n${STOPPED_NOTE}` : STOPPED_NOTE });
-    throw new StoppedError(stopped, usage);
+    const message = e instanceof Error ? e.message : String(e);
+    const kept = closeAnswer(added, partial, `[This answer failed here: ${message}]`, 'Not run: the answer failed.');
+    throw new FailedError(message, kept, usage);
   }
 
   async function loop(): Promise<AgentResult> {
@@ -196,43 +242,60 @@ export async function runAgent(
       usage = addUsage(usage, turn.usage);
       const tIdx = thinkingIndex === -1 ? textIndex : textIndex + 1;
       const calls = final ? [] : turn.toolCalls.filter((c) => c.function.name);
-      push({ role: 'assistant', content: turn.content, ...(calls.length ? { tool_calls: calls } : {}) });
+      // Providers reject a conversation with broken JSON in it, so a cut-off call is kept without its arguments.
+      const kept = calls.map((c) =>
+        argumentsComplete(c.function.arguments) ? c : { ...c, function: { ...c.function, arguments: '{}' } }
+      );
+      push({ role: 'assistant', content: turn.content, ...(kept.length ? { tool_calls: kept } : {}) });
       if (!turn.content) {
         steps.splice(tIdx, 1);
       }
       emit();
       if (calls.length === 0) {
-        return { added, usage, ...(final ? { limitReached: true } : {}) };
+        if (!turn.content.trim() && turn.finishReason !== 'length') {
+          added.pop();
+          throw new Error(EMPTY_ANSWER);
+        }
+        return {
+          added,
+          usage,
+          ...(final ? { limitReached: true } : {}),
+          ...(turn.finishReason === 'length' ? { cutOff: true } : {}),
+        };
       }
       const images: ContentPart[] = [];
-      for (const call of calls) {
-        const step: Step = {
-          kind: 'tool',
-          id: call.id,
-          name: call.function.name,
-          args: call.function.arguments,
-          status: 'running',
-        };
-        const stepIndex = steps.push(step) - 1;
-        emit();
+      const run = async (call: ToolCall, stepIndex: number): Promise<ToolResult> => {
+        const { name, arguments: raw } = call.function;
         let result: ToolResult;
-        try {
-          result = await deps.callTool(call.function.name, parseArguments(call.function.arguments), signal);
-        } catch (e) {
-          if (signal.aborted) {
-            throw e;
+        if (!argumentsComplete(raw)) {
+          result = {
+            text: 'Not run: the arguments were not complete JSON (the call was probably cut off). Send the whole call again, shorter if it was long.',
+            isError: true,
+          };
+        } else {
+          try {
+            result = await deps.callTool(name, parseArguments(raw), signal);
+          } catch (e) {
+            if (signal.aborted) {
+              throw e;
+            }
+            result = { text: `Tool call failed: ${e instanceof Error ? e.message : String(e)}`, isError: true };
           }
-          result = { text: `Tool call failed: ${e instanceof Error ? e.message : String(e)}`, isError: true };
         }
         steps[stepIndex] = {
-          ...step,
+          ...(steps[stepIndex] as Extract<Step, { kind: 'tool' }>),
           status: result.isError ? 'error' : 'done',
           result: result.text,
           ...(result.image ? { image: result.image } : {}),
+          ...(result.chart ? { chart: result.chart } : {}),
         };
         emit();
-        deps.afterTool?.(call.function.name, result);
-        const signature = `${call.function.name} ${call.function.arguments}`;
+        return result;
+      };
+      const record = (call: ToolCall, result: ToolResult) => {
+        const { name, arguments: raw } = call.function;
+        deps.afterTool?.(name, result);
+        const signature = `${name} ${raw}`;
         const repeats = (seenCalls.get(signature) ?? 0) + 1;
         seenCalls.set(signature, repeats);
         const repeatNote =
@@ -250,11 +313,33 @@ export async function runAgent(
         );
         if (result.image && !result.isError) {
           images.push(
-            { type: 'text', text: `Image from ${call.function.name} (call ${call.id}):` },
+            { type: 'text', text: `Image from ${name} (call ${call.id}):` },
             { type: 'image_url', image_url: { url: result.image } }
           );
         }
+      };
+      for (let i = 0; i < calls.length;) {
+        // Neighbouring calls that only read run together.
+        const batch = [calls[i]];
+        while (
+          deps.canRunTogether?.(batch[0].function.name) &&
+          i + batch.length < calls.length &&
+          batch.length < MAX_PARALLEL &&
+          deps.canRunTogether(calls[i + batch.length].function.name)
+        ) {
+          batch.push(calls[i + batch.length]);
+        }
+        const running = batch.map((call) => {
+          const { name, arguments: args } = call.function;
+          const index = steps.push({ kind: 'tool', id: call.id, name, args, status: 'running' }) - 1;
+          return () => run(call, index);
+        });
+        emit();
+        const results = await Promise.all(running.map((r) => r()));
+        batch.forEach((call, n) => record(call, results[n]));
+        i += batch.length;
       }
+      onRound?.([...added]);
       if (images.length) {
         // Tool messages can't carry images, so they follow as a user message (this run only).
         wire.push({ role: 'user', content: images });

@@ -73,7 +73,7 @@ describe('ChatView', () => {
     resetChatStore();
     resetAssistantCaches();
     fetchConfig.mockResolvedValue(config);
-    listTools.mockResolvedValue({ tools: [{ name: 'query_sql' }, { name: 'query_prometheus' }] });
+    listTools.mockResolvedValue([{ name: 'query_sql' }, { name: 'query_prometheus' }]);
   });
 
   it('greets the user with page questions and suggestions', async () => {

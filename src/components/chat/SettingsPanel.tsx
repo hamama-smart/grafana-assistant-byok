@@ -5,7 +5,9 @@ import { getBackendSrv } from '@grafana/runtime';
 import { LinkButton, Text, useStyles2 } from '@grafana/ui';
 import { PLUGIN_ID } from '../../constants';
 import { Rule } from '../../assistant/rules';
+import type { OwnUsage } from '../../assistant/usage';
 import { RulesEditor } from '../rules/RulesEditor';
+import { UsageSummary } from '../usage/OwnUsage';
 
 interface Props {
   userRules: Rule[];
@@ -14,6 +16,8 @@ interface Props {
   isAdmin: boolean;
   /** Called after an admin saved org rules (so config is reloaded). */
   onOrgRulesSaved: () => void;
+  /** The user's usage this month, once known. */
+  usage: OwnUsage | null;
 }
 
 /** Saves org rules into the plugin's jsonData, keeping the other settings (admin only; Grafana enforces it). */
@@ -26,7 +30,7 @@ export async function saveOrgRules(rules: Rule[]) {
   });
 }
 
-export function SettingsPanel({ userRules, onSaveUserRules, orgRules, isAdmin, onOrgRulesSaved }: Props) {
+export function SettingsPanel({ userRules, onSaveUserRules, orgRules, isAdmin, onOrgRulesSaved, usage }: Props) {
   const styles = useStyles2(getStyles);
   return (
     <div className={styles.panel}>
@@ -73,12 +77,19 @@ export function SettingsPanel({ userRules, onSaveUserRules, orgRules, isAdmin, o
                 icon="cog"
                 href={`/plugins/${PLUGIN_ID}?page=configuration`}
               >
-                Models and provider key
+                Models, provider key and usage limits
               </LinkButton>
             )
           }
         />
       </section>
+
+      {usage && (
+        <section className={styles.section}>
+          <Text element="h4">Your usage this month</Text>
+          <UsageSummary usage={usage} />
+        </section>
+      )}
     </div>
   );
 }

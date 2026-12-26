@@ -90,6 +90,8 @@ type Settings struct {
 	DefaultEffort string `json:"defaultEffort"`
 	// OrgRules are instructions from the admin for every conversation.
 	OrgRules Rules `json:"orgRules"`
+	// Limits are the monthly usage limits.
+	Limits Limits `json:"limits"`
 
 	apiKey string
 }

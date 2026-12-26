@@ -2,6 +2,13 @@
 // AITextArea, AITextInput in Grafana and other plugins). The SDK looks up a
 // factory on window; we register it when the plugin is preloaded.
 
+// The SDK's own types, so a part of its contract that is missing here fails the type check.
+import type {
+  InlineAssistant,
+  InlineAssistantConfig,
+  InlineAssistantFactory,
+  InlineAssistantPromptOptions,
+} from '@grafana/assistant';
 import { runAgent, ToolResult } from '../assistant/agent';
 import { streamCompletion } from '../assistant/backendClient';
 import type { ClientTool } from '../assistant/clientTools';
@@ -9,30 +16,7 @@ import type { ClientTool } from '../assistant/clientTools';
 const FACTORY_KEY = '__grafanaAssistantInlineFactory__';
 const INITIALIZER_KEY = '__grafanaAssistantInlineInitializer__';
 
-/** A tool created with the SDK's createTool(). */
-interface SdkTool {
-  name: string;
-  description: string;
-  inputSchema?: Record<string, unknown>;
-  invoke: (input: unknown, opts: { signal?: AbortSignal }) => Promise<unknown>;
-}
-
-export interface SendPromptOptions {
-  prompt: string;
-  systemPrompt?: string;
-  tools?: SdkTool[];
-  agentName?: string;
-  agentId?: string;
-  onStart?: () => void;
-  onDelta?: (delta: string) => void;
-  onComplete?: (text: string) => void;
-  onError?: (err: Error) => void;
-}
-
-export interface InlineAssistant {
-  sendPrompt(options: SendPromptOptions): Promise<void>;
-  cancel(): void;
-}
+type SdkTool = NonNullable<InlineAssistantPromptOptions['tools']>[number];
 
 const DEFAULT_SYSTEM =
   'You are the Grafana Assistant generating text inline in a Grafana form. Return only the requested content: no preamble, no quotes, no Markdown fences unless asked. Match the language of the request.';
@@ -49,7 +33,7 @@ function toClientTool(t: SdkTool): ClientTool {
     },
     run: async (args, signal): Promise<ToolResult> => {
       try {
-        const out = await t.invoke(args, { signal });
+        const out = await t.invoke(args, { signal } as Parameters<SdkTool['invoke']>[1]);
         return { text: typeof out === 'string' ? out : JSON.stringify(out), isError: false };
       } catch (e) {
         return { text: e instanceof Error ? e.message : String(e), isError: true };
@@ -58,8 +42,16 @@ function toClientTool(t: SdkTool): ClientTool {
   };
 }
 
-/** Creates an inline assistant for one caller (origin). */
-export function createInlineAssistant(_origin: string): InlineAssistant {
+/** The SDK has levels above ours; they get our highest. */
+function effortOf(level: InlineAssistantConfig['reasoningLevel']): string {
+  return level === 'xhigh' || level === 'max' ? 'high' : (level ?? 'none');
+}
+
+/**
+ * Creates an inline assistant for one caller (origin). `config.weak` (use a
+ * smaller model) has no counterpart here: the admin's default model answers.
+ */
+export function createInlineAssistant(_origin: string, config: InlineAssistantConfig = {}): InlineAssistant {
   let controller: AbortController | null = null;
   return {
     async sendPrompt(options) {
@@ -68,17 +60,22 @@ export function createInlineAssistant(_origin: string): InlineAssistant {
       controller = current;
       const tools = (options.tools ?? []).map(toClientTool);
       let emitted = '';
+      let step = 0;
       try {
         options.onStart?.();
         const result = await runAgent(
           [{ role: 'user', content: options.prompt }],
           {
-            complete: (messages, onUpdate, signal) =>
-              streamCompletion(
+            complete: (messages, onUpdate, signal, opts) => {
+              step++;
+              // The last step the caller allows has no tools, so it ends in an answer.
+              const last = opts?.noTools || (config.maxSteps !== undefined && step >= config.maxSteps);
+              return streamCompletion(
                 {
-                  effort: 'none',
+                  effort: effortOf(config.reasoningLevel),
+                  maxTokens: config.maxTokens,
                   messages: [{ role: 'system', content: options.systemPrompt ?? DEFAULT_SYSTEM }, ...messages],
-                  tools: tools.map((t) => t.definition),
+                  tools: last ? undefined : tools.map((t) => t.definition),
                 },
                 (turn) => {
                   // Stream only the final text (tool rounds have no content).
@@ -89,7 +86,8 @@ export function createInlineAssistant(_origin: string): InlineAssistant {
                   onUpdate(turn);
                 },
                 signal
-              ),
+              );
+            },
             callTool: async (name, args, signal) =>
               tools.find((t) => t.definition.function.name === name)?.run(args, signal) ?? {
                 text: `Unknown tool ${name}`,
@@ -110,13 +108,17 @@ export function createInlineAssistant(_origin: string): InlineAssistant {
     cancel() {
       controller?.abort();
     },
+    dispose() {
+      controller?.abort();
+      controller = null;
+    },
   };
 }
 
 /** Registers the factory/initializer globals the SDK uses. Safe to call more than once. */
 export function registerInlineAssistant() {
   const w = window as unknown as Record<string, unknown>;
-  const factory = async (origin: string) => createInlineAssistant(origin);
+  const factory: InlineAssistantFactory = async (origin, config) => createInlineAssistant(origin, config);
   if (!w[FACTORY_KEY]) {
     w[FACTORY_KEY] = factory;
   }

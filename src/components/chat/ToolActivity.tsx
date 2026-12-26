@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { css, cx } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
-import { Icon, Spinner, useStyles2 } from '@grafana/ui';
+import { Icon, Modal, Spinner, useStyles2 } from '@grafana/ui';
 import type { Step } from '../../assistant/agent';
 import { parseArguments } from '../../assistant/stream';
 
@@ -14,6 +14,11 @@ export type ActivityItem = ToolStep | { kind: 'thinking'; text: string; duration
 const COLLAPSE_OVER = 3;
 
 const LABELS: Record<string, string> = {
+  show_chart: 'Showed a chart',
+  navigate_to: 'Opened a page',
+  load_skill: 'Read instructions',
+  call_plugin_function: 'Ran a plugin function',
+  preview_dashboard: 'Opened a preview',
   search_dashboards: 'Searched dashboards',
   search_folders: 'Searched folders',
   get_dashboard_by_uid: 'Read dashboard',
@@ -83,9 +88,50 @@ const LABELS: Record<string, string> = {
   get_doc: 'Read Grafana docs',
 };
 
-function humanize(name: string) {
-  const s = name.replace(/_/g, ' ');
-  return s.charAt(0).toUpperCase() + s.slice(1);
+/** Past tense → [while it runs, base form for "Couldn’t …"]. */
+const VERBS: Record<string, [string, string]> = {
+  Searched: ['Searching', 'search'],
+  Read: ['Reading', 'read'],
+  Updated: ['Updating', 'update'],
+  Created: ['Creating', 'create'],
+  Listed: ['Listing', 'list'],
+  Described: ['Describing', 'describe'],
+  Ran: ['Running', 'run'],
+  Looked: ['Looking', 'look'],
+  Opened: ['Opening', 'open'],
+  Edited: ['Editing', 'edit'],
+  Summarized: ['Summarizing', 'summarize'],
+  Changed: ['Changing', 'change'],
+  Added: ['Adding', 'add'],
+  Queried: ['Querying', 'query'],
+  Analyzed: ['Analyzing', 'analyze'],
+  Checked: ['Checking', 'check'],
+  Rendered: ['Rendering', 'render'],
+  Showed: ['Showing', 'show'],
+};
+
+/** What a tool call did, is doing, or couldn't do. */
+export function toolLabel(name: string, status: ToolStep['status']): string {
+  const words = name.replace(/_/g, ' ');
+  const done = LABELS[name];
+  if (!done) {
+    const plain = words.charAt(0).toUpperCase() + words.slice(1);
+    return status === 'error' ? `${plain}: failed` : plain;
+  }
+  if (status === 'done') {
+    return done;
+  }
+  const [verb, ...rest] = done.replace(' (unsaved)', '').split(' ');
+  const [doing, base] = VERBS[verb] ?? [verb, verb.toLowerCase()];
+  return status === 'running' ? `${[doing, ...rest].join(' ')}…` : `Couldn’t ${[base, ...rest].join(' ')}`;
+}
+
+/** The first line of an error, without the technical prefix. */
+function errorLine(step: ToolStep): string {
+  return (step.result ?? '')
+    .split('\n')[0]
+    .replace(/^(Tool call failed|ERROR|Error):\s*/i, '')
+    .slice(0, 200);
 }
 
 /** A short hint of what the call was about (query, table, search term). */
@@ -122,7 +168,9 @@ function pretty(raw: string): string {
 function ToolRow({ step }: { step: ToolStep }) {
   const styles = useStyles2(getStyles);
   const [open, setOpen] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
   const hint = detail(step);
+  const error = step.status === 'error' ? errorLine(step) : '';
   return (
     <div className={styles.row}>
       <button type="button" className={styles.header} onClick={() => setOpen(!open)} aria-expanded={open}>
@@ -135,7 +183,7 @@ function ToolRow({ step }: { step: ToolStep }) {
             <Icon name="check" className={styles.done} size="sm" />
           )}
         </span>
-        <span className={styles.label}>{LABELS[step.name] ?? humanize(step.name)}</span>
+        <span className={styles.label}>{toolLabel(step.name, step.status)}</span>
         {hint && (
           <span className={styles.hint} dir="auto">
             {hint}
@@ -143,10 +191,20 @@ function ToolRow({ step }: { step: ToolStep }) {
         )}
         <Icon name={open ? 'angle-up' : 'angle-down'} size="sm" className={styles.chevron} />
       </button>
+      {error && !open && (
+        <div className={styles.errorLine} dir="auto">
+          {error}
+        </div>
+      )}
       {step.image && (
-        <a href={step.image} target="_blank" rel="noreferrer" className={styles.shotLink} title="Open the screenshot">
+        <button type="button" className={styles.shotLink} title="Enlarge" onClick={() => setZoomed(true)}>
           <img className={styles.shot} src={step.image} alt="Screenshot the assistant looked at" />
-        </a>
+        </button>
+      )}
+      {zoomed && (
+        <Modal title="What the assistant looked at" isOpen onDismiss={() => setZoomed(false)}>
+          <img className={styles.zoomed} src={step.image} alt="Screenshot the assistant looked at" />
+        </Modal>
       )}
       {open && (
         <div className={styles.details}>
@@ -192,25 +250,35 @@ function ThinkingRow({ item }: { item: Extract<ActivityItem, { kind: 'thinking' 
 
 /** "Read alert rules, Queried Prometheus and 3 more" */
 function summary(tools: ToolStep[]): string {
-  const names = Array.from(new Set(tools.map((t) => LABELS[t.name] ?? humanize(t.name))));
+  const names = Array.from(new Set(tools.map((t) => toolLabel(t.name, 'done'))));
   if (names.length <= 2) {
     return names.join(', ');
   }
   return `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`;
 }
 
+/** Rows shown under the summary while a long activity is still going on. */
+const LIVE_ROWS = 2;
+
 /**
- * The work between two pieces of answer text: thinking and tool calls, in
- * one block. Once the answer is done, long activity collapses to one line.
+ * The work between two pieces of answer text: thinking and tool calls, in one
+ * block. Long activity collapses to one line; while it's still going on, the
+ * latest rows show below it. `live`: this is what is happening now.
  */
-export function ToolActivity({ items, streaming }: { items: ActivityItem[]; streaming: boolean }) {
+export const ToolActivity = React.memo(function ToolActivity({
+  items,
+  live,
+}: {
+  items: ActivityItem[];
+  live: boolean;
+}) {
   const styles = useStyles2(getStyles);
-  const [expanded, setExpanded] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState(false);
   const tools = items.filter((i): i is ToolStep => i.kind === 'tool');
-  const collapsible = !streaming && items.length > COLLAPSE_OVER && tools.length > 0;
-  const open = !collapsible || (expanded ?? false);
+  const collapsible = items.length > COLLAPSE_OVER && tools.length > 0;
   const failed = tools.filter((t) => t.status === 'error').length;
   const thoughtMs = items.reduce((n, i) => n + (i.kind === 'thinking' ? (i.durationMs ?? 0) : 0), 0);
+  const from = !collapsible || expanded ? 0 : live ? items.length - LIVE_ROWS : items.length;
   return (
     <div className={styles.block}>
       {collapsible && (
@@ -218,33 +286,33 @@ export function ToolActivity({ items, streaming }: { items: ActivityItem[]; stre
           <button
             type="button"
             className={cx(styles.header, styles.summary)}
-            onClick={() => setExpanded(!open)}
-            aria-expanded={open}
+            onClick={() => setExpanded(!expanded)}
+            aria-expanded={expanded}
           >
             <span className={styles.status}>
-              {failed ? (
-                <Icon name="exclamation-triangle" className={styles.error} size="sm" />
-              ) : (
-                <Icon name="check" className={styles.done} size="sm" />
-              )}
+              {live ? <Spinner inline size="sm" /> : <Icon name="check" className={styles.done} size="sm" />}
             </span>
             <span className={styles.label}>
+              {live ? 'Working · ' : ''}
               {tools.length} {tools.length === 1 ? 'step' : 'steps'}
-              {thoughtMs >= 1000 ? ` · thought for ${Math.round(thoughtMs / 1000)}s` : ''}
+              {!live && thoughtMs >= 1000 ? ` · thought for ${Math.round(thoughtMs / 1000)}s` : ''}
               {failed ? ` · ${failed} failed` : ''}
             </span>
-            <span className={styles.hint}>{summary(tools)}</span>
-            <Icon name={open ? 'angle-up' : 'angle-down'} size="sm" className={styles.chevron} />
+            <span className={styles.hint}>{live ? '' : summary(tools)}</span>
+            <Icon name={expanded ? 'angle-up' : 'angle-down'} size="sm" className={styles.chevron} />
           </button>
         </div>
       )}
-      {open &&
-        items.map((item, i) =>
-          item.kind === 'tool' ? <ToolRow key={item.id || i} step={item} /> : <ThinkingRow key={`t${i}`} item={item} />
-        )}
+      {items.map((item, i) =>
+        i < from ? null : item.kind === 'tool' ? (
+          <ToolRow key={item.id || i} step={item} />
+        ) : (
+          <ThinkingRow key={`t${i}`} item={item} />
+        )
+      )}
     </div>
   );
-}
+});
 
 const getStyles = (theme: GrafanaTheme2) => ({
   block: css({
@@ -267,6 +335,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     textAlign: 'start',
     cursor: 'pointer',
     '&:hover': { background: theme.colors.action.hover, color: theme.colors.text.primary },
+    '@media (pointer: coarse)': { minHeight: 40 },
   }),
   status: css({ display: 'flex', width: 16, justifyContent: 'center', flexShrink: 0 }),
   done: css({ color: theme.colors.success.text }),
@@ -282,7 +351,20 @@ const getStyles = (theme: GrafanaTheme2) => ({
     fontSize: theme.typography.bodySmall.fontSize,
     color: theme.colors.text.secondary,
   }),
-  shotLink: css({ display: 'block', padding: theme.spacing(0, 1, 1, 4) }),
+  shotLink: css({
+    display: 'block',
+    padding: theme.spacing(0, 1, 1, 4),
+    background: 'none',
+    border: 'none',
+    cursor: 'zoom-in',
+  }),
+  zoomed: css({ display: 'block', maxWidth: '100%', maxHeight: '75vh', margin: '0 auto' }),
+  errorLine: css({
+    padding: theme.spacing(0, 1, 0.75, 4),
+    fontSize: theme.typography.bodySmall.fontSize,
+    color: theme.colors.warning.text,
+    overflowWrap: 'anywhere',
+  }),
   shot: css({
     display: 'block',
     maxWidth: '100%',

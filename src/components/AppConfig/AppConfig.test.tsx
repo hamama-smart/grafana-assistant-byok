@@ -1,0 +1,112 @@
+import React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import AppConfig, { AppConfigProps } from './AppConfig';
+import { resetAssistantCaches } from '../chat/useAssistant';
+
+const post = jest.fn();
+const get = jest.fn();
+jest.mock('@grafana/runtime', () => ({
+  getBackendSrv: () => ({ get: (...a: unknown[]) => get(...a), post: (...a: unknown[]) => post(...a) }),
+}));
+jest.mock('../chat/useAssistant', () => ({ resetAssistantCaches: jest.fn() }));
+jest.mock('../chat/SettingsPanel', () => ({ saveOrgRules: jest.fn() }));
+
+const URL_A = 'https://a.example/v1';
+const offered = [
+  { id: 'x/big', name: 'Big', vision: true, reasoning: true },
+  { id: 'x/big-mini', name: 'Big Mini', vision: false, reasoning: true },
+];
+
+async function show(models = [{ id: 'one', label: 'One', reasoning: false }] as object[]) {
+  const meta = { enabled: true, jsonData: { providerUrl: URL_A, models }, secureJsonFields: { apiKey: true } };
+  render(<AppConfig {...({ plugin: { meta }, query: {} } as unknown as AppConfigProps)} />);
+  await waitFor(() => expect(post).toHaveBeenCalled());
+  post.mockClear();
+}
+const settings = () => post.mock.calls.find(([url]) => String(url).endsWith('/settings'))?.[1];
+const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+const contexts = () => screen.getAllByPlaceholderText(/^auto/) as HTMLInputElement[];
+const type = (el: HTMLElement, value: string) => {
+  fireEvent.change(el, { target: { value } });
+  fireEvent.blur(el);
+};
+
+describe('configuration page', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    get.mockResolvedValue({});
+    post.mockResolvedValue({ models: offered });
+  });
+
+  it('lets the assistant read the settings again after a save', async () => {
+    await show();
+    save();
+    await screen.findByText('Saved');
+    expect(resetAssistantCaches).toHaveBeenCalled();
+    expect(settings().secureJsonData).toBeUndefined();
+    expect(settings().jsonData.models).toEqual([{ id: 'one', label: 'One', reasoning: false }]);
+  });
+
+  it('removes a key that was reset and left empty', async () => {
+    await show();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+    save();
+    await screen.findByText(/API key was removed/);
+    expect(settings().secureJsonData).toEqual({ apiKey: '' });
+  });
+
+  it('does not send a saved key to another server', async () => {
+    await show();
+    fireEvent.change(screen.getByDisplayValue(URL_A), { target: { value: 'https://b.example/v1' } });
+    save();
+    await screen.findByText(/saved API key is for a\.example/);
+    expect(settings()).toBeUndefined();
+  });
+
+  it('keeps each model’s context size when another one is removed', async () => {
+    await show([
+      { id: 'one', label: 'One', reasoning: false, contextLength: 64000 },
+      { id: 'two', label: 'Two', reasoning: false, contextLength: 131072 },
+    ]);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Remove model' })[0]);
+    expect(contexts()[0].value).toBe('131072');
+    fireEvent.blur(contexts()[0]);
+    save();
+    await screen.findByText('Saved');
+    expect(settings().jsonData.models).toEqual([{ id: 'two', label: 'Two', reasoning: false, contextLength: 131072 }]);
+  });
+
+  it('does not save an unreadable context size', async () => {
+    await show();
+    type(contexts()[0], 'lots');
+    save();
+    await screen.findByText(/context size of One is not a number/);
+    expect(settings()).toBeUndefined();
+    expect(contexts()[0].value).toBe('lots');
+    type(contexts()[0], '200k');
+    save();
+    await screen.findByText('Saved');
+    expect(settings().jsonData.models[0].contextLength).toBe(200000);
+  });
+
+  it('names a model after its final ID, but keeps a label the admin typed', async () => {
+    await show([{ id: '', label: '', reasoning: false }]);
+    const id = screen.getByPlaceholderText('provider/model');
+    const label = () => (screen.getByPlaceholderText('Shown in the picker') as HTMLInputElement).value;
+    fireEvent.change(id, { target: { value: 'x/big' } });
+    await waitFor(() => expect(label()).toBe('Big'));
+    fireEvent.change(id, { target: { value: 'x/big-m' } });
+    fireEvent.change(id, { target: { value: 'x/big-mini' } });
+    expect(label()).toBe('Big Mini');
+    fireEvent.change(screen.getByPlaceholderText('Shown in the picker'), { target: { value: 'Mine' } });
+    fireEvent.change(id, { target: { value: 'x/big' } });
+    expect(label()).toBe('Mine');
+  });
+
+  it('shows why Grafana refused a save', async () => {
+    await show();
+    post.mockRejectedValue({ status: 403, statusText: 'Forbidden', data: { message: 'You need more permissions' } });
+    save();
+    await screen.findByText('You need more permissions');
+  });
+});

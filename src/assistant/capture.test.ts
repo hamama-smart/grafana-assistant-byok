@@ -1,6 +1,11 @@
-import { findPanel, listPanels } from './capture';
+import { toJpeg } from 'html-to-image';
+import { capturePage, findPanel, listPanels, splitHeight } from './capture';
 
-jest.mock('html-to-image', () => ({ toJpeg: jest.fn() }));
+jest.mock('html-to-image', () => ({ toJpeg: jest.fn(async () => 'data:,') }));
+jest.mock('@grafana/runtime', () => ({
+  // Grafana's own path, without the sub-path it may be served under.
+  locationService: { getLocation: () => ({ pathname: '/d/abc/kit' }) },
+}));
 
 function panel(id: string, title: string) {
   // As Grafana 13 renders them: both attributes are "panel-<id>".
@@ -28,5 +33,40 @@ describe('panel lookup', () => {
     expect(findPanel(panels, 'water ph')?.id).toBe('7');
     expect(findPanel(panels, 'oxygen')?.id).toBe('2');
     expect(findPanel(panels, 'nothing')).toBeUndefined();
+  });
+});
+
+describe('capturePage', () => {
+  const size = (el: Element, width: number, height: number) =>
+    Object.defineProperties(el, { scrollWidth: { value: width }, scrollHeight: { value: height } });
+
+  it('finds the panel when Grafana is served under a sub-path', async () => {
+    window.history.pushState({}, '', '/grafana/d/abc/kit');
+    document.body.innerHTML = panel('7', 'Water pH');
+    const el = document.querySelector('[data-viz-panel-key]')!;
+    el.scrollIntoView = jest.fn();
+    size(el, 600, 300);
+    expect(await capturePage({ panel: 'water ph' })).toMatchObject({ width: 600, height: 300, scale: 1 });
+  });
+
+  it('captures a tall dashboard in parts at a readable size', async () => {
+    document.body.innerHTML = `<main>${panel('7', 'Water pH')}</main>`;
+    size(document.querySelector('main')!, 1400, 9000);
+    const shot = await capturePage({ part: 2 });
+    expect(shot).toMatchObject({ width: 1400, height: 1500, scale: 1, part: 2, parts: 6 });
+    expect((toJpeg as jest.Mock).mock.lastCall[1].style.transform).toBe('translateY(-1500px)');
+    await expect(capturePage({ part: 7 })).rejects.toThrow('it has 6');
+  });
+
+  it('splits between panels where it can', () => {
+    expect(splitHeight(2500, 1000, [400, 800, 1200, 1700, 2500])).toEqual([
+      { top: 0, height: 800 },
+      { top: 800, height: 900 },
+      { top: 1700, height: 800 },
+    ]);
+    expect(splitHeight(1500, 1000, [1500])).toEqual([
+      { top: 0, height: 1000 },
+      { top: 1000, height: 500 },
+    ]);
   });
 });

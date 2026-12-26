@@ -55,17 +55,23 @@ export function contextIcon(ctx: PageContext): 'apps' | 'graph-bar' | 'compass' 
   }
 }
 
-/** A line for the model describing the attached context. */
-export function contextForPrompt(ctx: PageContext): string {
+/**
+ * A line for the model describing the attached context. `away`: the user is on
+ * the assistant's own full page now and came from there.
+ */
+export function contextForPrompt(ctx: PageContext, away = false): string {
   switch (ctx.kind) {
     case 'dashboard':
+      if (away) {
+        return `The user came here from the dashboard "${ctx.dashboardTitle ?? ctx.dashboardUid}" (uid ${ctx.dashboardUid}), which is not open now. "This dashboard" means that one.`;
+      }
       return `The user is viewing the dashboard "${ctx.dashboardTitle ?? ctx.dashboardUid}" (uid ${ctx.dashboardUid}). "This dashboard" means this one.`;
     case 'panel':
       return `The user is asking about the panel ${ctx.panelTitle ? `"${ctx.panelTitle}" ` : ''}(id ${ctx.panelId}) on the dashboard "${ctx.dashboardTitle ?? ctx.dashboardUid}" (uid ${ctx.dashboardUid}). "This panel" means this one; read it with get_dashboard_panel_queries / get_dashboard_property before answering.`;
     case 'explore':
-      return 'The user is in Explore.';
+      return away ? 'The user came here from Explore.' : 'The user is in Explore.';
     case 'alerting':
-      return 'The user is on the Alerting pages.';
+      return away ? 'The user came here from the Alerting pages.' : 'The user is on the Alerting pages.';
   }
 }
 
@@ -77,9 +83,17 @@ export function sameContext(a: PageContext | null, b: PageContext | null): boole
 export function suggestions(ctx: PageContext | null): string[] {
   switch (ctx?.kind) {
     case 'panel':
-      return ['Explain what this panel shows', 'Is anything unusual in the last 24 hours?', 'Improve this panel’s query'];
+      return [
+        'Explain what this panel shows',
+        'Is anything unusual in the last 24 hours?',
+        'Improve this panel’s query',
+      ];
     case 'dashboard':
-      return ['Summarize this dashboard', 'Which series on this dashboard stopped reporting?', 'Add a panel for daily averages'];
+      return [
+        'Summarize this dashboard',
+        'Which series on this dashboard stopped reporting?',
+        'Add a panel for daily averages',
+      ];
     case 'alerting':
       return ['Which alerts are firing and why?', 'Which alert rules fired most this week?'];
     default:

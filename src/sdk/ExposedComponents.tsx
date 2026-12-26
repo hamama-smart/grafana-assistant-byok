@@ -89,7 +89,7 @@ export function HomePrompt() {
     <StandalonePrompt
       className={styles.home}
       mode="assistant"
-      placeholder="Ask anything about your dashboards, alerts and data…"
+      placeholder="Ask about your dashboards, alerts and data…"
       onSubmit={(prompt, _items, mode) => openAssistant({ origin: 'grafana/homepage', prompt, mode, autoSend: true })}
     />
   );

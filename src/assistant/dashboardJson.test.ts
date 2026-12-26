@@ -52,7 +52,7 @@ describe('dashboard JSON conversion', () => {
       },
     });
     expect(spec.elements['panel-2'].spec.data.spec.transformations).toEqual([
-      { kind: 'organize', spec: { id: 'organize', options: {} } },
+      { kind: 'Transformation', group: 'organize', spec: { options: {} } },
     ]);
     expect(spec.layout.kind).toBe('RowsLayout');
     expect(spec.layout.spec.rows.map((r: { spec: { title: string } }) => r.spec.title)).toEqual(['Now', 'Trends']);
@@ -81,12 +81,12 @@ describe('dashboard JSON conversion', () => {
           { type: 'text', title: 'a' },
           { type: 'text', title: 'b' },
         ],
-        templating: { list: [{ name: 'v', type: 'adhoc' }] },
+        templating: { list: [{ name: 'v', type: 'mystery' }] },
       },
       typeOf
     );
     expect(Object.keys(spec.elements)).toEqual(['panel-1', 'panel-2']);
-    expect(warnings[0]).toContain('"v" of type "adhoc"');
+    expect(warnings[0]).toContain('no variable type "mystery"');
   });
 
   it('round-trips variables through classic templating', () => {
@@ -124,5 +124,61 @@ describe('dashboard JSON conversion', () => {
       sort: 1,
     });
     expect(classicToV2(back, typeOf).spec.variables).toEqual(spec.variables);
+  });
+});
+
+describe('new dashboards', () => {
+  const titles = (spec: Record<string, any>) =>
+    Object.fromEntries(Object.entries<any>(spec.elements).map(([name, e]) => [name, e.spec.title]));
+
+  it('gives panels in collapsed rows ids of their own', () => {
+    const inside = [{ id: 1, title: 'A' }, { id: 2, title: 'B' }, { title: 'C' }, { id: 2, title: 'D' }].map(
+      (p, i) => ({ type: 'text', gridPos: { x: 0, y: i, w: 6, h: 1 }, ...p })
+    );
+    const { spec } = classicToV2({ title: 'x', panels: [{ id: 1, type: 'row', collapsed: true, panels: inside }] });
+    expect(titles(spec)).toEqual({ 'panel-1': 'A', 'panel-2': 'B', 'panel-3': 'C', 'panel-4': 'D' });
+    const items = spec.layout.spec.rows[0].spec.layout.spec.items;
+    expect(new Set(items.map((i: any) => i.spec.element.name)).size).toBe(4);
+  });
+
+  it('keeps library panels, repeats, annotations and all variable types', () => {
+    const { spec, warnings } = classicToV2({
+      title: 'x',
+      panels: [
+        { id: 1, title: 'Lib', libraryPanel: { uid: 'u', name: 'n' }, gridPos: { x: 0, y: 0, w: 6, h: 4 } },
+        { id: 2, type: 'row', title: 'R', repeat: 'host', gridPos: { x: 0, y: 4, w: 24, h: 1 } },
+        { id: 3, type: 'stat', repeat: 'host', maxPerRow: 4, gridPos: { x: 0, y: 5, w: 6, h: 4 } },
+      ],
+      annotations: { list: [{ name: 'Deploys', datasource: { type: 'prometheus', uid: 'p' }, expr: 'd' }] },
+      templating: { list: ['adhoc', 'switch', 'groupby'].map((type) => ({ type, name: type })) },
+    });
+    expect(warnings).toEqual([]);
+    expect(spec.elements['panel-1']).toEqual({
+      kind: 'LibraryPanel',
+      spec: { id: 1, title: 'Lib', libraryPanel: { uid: 'u', name: 'n' } },
+    });
+    expect(spec.layout.spec.rows[1].spec.repeat).toEqual({ mode: 'variable', value: 'host' });
+    expect(spec.layout.spec.rows[1].spec.layout.spec.items[0].spec.repeat).toMatchObject({
+      value: 'host',
+      maxPerRow: 4,
+    });
+    expect(spec.annotations.map((a: any) => a.spec.name)).toEqual(['Annotations & Alerts', 'Deploys']);
+    expect(spec.variables.map((v: any) => v.kind)).toEqual(['AdhocVariable', 'SwitchVariable', 'GroupByVariable']);
+  });
+
+  it('refuses something that should be a list', () => {
+    expect(() => classicToV2({ title: 'x', templating: { list: { '-': {} } } })).toThrow('must be a list');
+  });
+
+  it('stacks panels without a position instead of piling them up', () => {
+    const { spec } = classicToV2({ title: 'x', panels: [{ type: 'text' }, { type: 'text' }] });
+    expect(spec.layout.spec.items.map((i: any) => i.spec.y)).toEqual([0, 8]);
+  });
+
+  it('shows text queries of variables as text', () => {
+    const list = [{ type: 'query', name: 'v', query: 'select 1', refresh: 0 }];
+    const { spec } = classicToV2({ title: 'x', templating: { list } });
+    expect(spec.variables[0].spec.query.spec).toEqual({ __legacyStringValue: 'select 1' });
+    expect(v2ToClassic(spec).templating.list[0]).toMatchObject({ query: 'select 1', refresh: 0 });
   });
 });

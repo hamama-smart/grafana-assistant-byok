@@ -16,9 +16,11 @@ interface Props {
   starters: Starter[];
   onPick: (text: string, context?: ChatContextItem[]) => void;
   compact: boolean;
+  /** Still loading, or something else is being answered. */
+  disabled?: boolean;
 }
 
-export function Welcome({ userName, context, questions, starters, onPick, compact }: Props) {
+export function Welcome({ userName, context, questions, starters, onPick, compact, disabled }: Props) {
   const styles = useStyles2(getStyles);
   const first = userName.split(/\s+/)[0];
   const items: Array<{ label: string; prompt: string; context?: ChatContextItem[]; icon: 'bolt' | 'comment-alt' }> = [
@@ -42,7 +44,7 @@ export function Welcome({ userName, context, questions, starters, onPick, compac
       </div>
       <h2 className={styles.title}>{first ? `Hi ${first}, how can I help?` : 'How can I help?'}</h2>
       <p className={styles.subtitle}>
-        Ask about your data, build or fix dashboards, investigate alerts. I work with your Grafana permissions.
+        Ask about your data, build or fix dashboards, look into alerts. You review and save every change.
       </p>
       <div className={compact ? styles.listCompact : styles.list}>
         {unique.map((s) => (
@@ -50,6 +52,7 @@ export function Welcome({ userName, context, questions, starters, onPick, compac
             key={s.prompt}
             type="button"
             className={styles.suggestion}
+            disabled={disabled}
             onClick={() => onPick(s.prompt, s.context)}
             dir="auto"
           >
@@ -106,7 +109,8 @@ const getStyles = (theme: GrafanaTheme2) => ({
     color: theme.colors.text.primary,
     cursor: 'pointer',
     transition: 'border-color 0.15s, background 0.15s',
-    '&:hover': { borderColor: theme.colors.border.medium, background: theme.colors.action.hover },
+    '&:disabled': { cursor: 'default', opacity: 0.7 },
+    '&:hover:not(:disabled)': { borderColor: theme.colors.border.medium, background: theme.colors.action.hover },
   }),
   suggestionIcon: css({ color: theme.colors.text.secondary, marginTop: 2, flexShrink: 0 }),
 });

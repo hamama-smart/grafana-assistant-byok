@@ -9,7 +9,8 @@ const pageNav = { text: DISPLAY_NAME, icon: 'ai-sparkle' as const };
 
 export default function ChatPage() {
   return (
-    <PluginPage pageNav={pageNav}>
+    // The breadcrumb names the page already; the space is better spent on the conversation.
+    <PluginPage pageNav={pageNav} renderTitle={() => <h1 className="sr-only">{DISPLAY_NAME}</h1>}>
       <ChatView variant="page" />
     </PluginPage>
   );

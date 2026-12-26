@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.5.0
+
+- **Monthly usage limits.** Admins set a default limit for every user, in US dollars or tokens, and other limits for single users. The configuration page shows what each user used this month; users see their own usage, a notice from 80%, and a clear message at the limit. Counts survive restarts.
+- **Charts in answers.** The assistant can show a live Grafana chart inside the conversation, with a button that opens its query in Explore.
+- **Answers no longer get lost.**
+  - The question is saved when it's sent, and the work after every step. After a reload or a crash the answer shows as interrupted, with **Continue** and **Try again**.
+  - A connection that breaks in the middle is reported. Before, the part that had arrived looked like the whole answer.
+  - A busy provider (rate limit, overload) is asked again up to three times, and the chat says so.
+  - When an answer fails, the steps that finished stay in the conversation, so the next message builds on them.
+  - Long answers aren't cut after a fixed time any more, only when the provider goes silent for three minutes.
+- **Edit and compare.** Edit the last message (or press the up arrow in an empty composer) and ask again. Earlier answers are kept, and you can switch between them.
+- **Conversations:** search, rename, and undo after deleting. You can read or start another conversation while an answer is being written. Two browser tabs no longer overwrite each other's messages.
+- **Layout:**
+  - The floating window has a steady size. It used to grow with the conversation until its header was off the screen.
+  - On phones the composer stays in view, also above the keyboard, and Enter starts a new line.
+  - Code blocks have a header with the language, **Copy**, and **Open in Explore** for PromQL, LogQL and TraceQL.
+  - Mixed Hebrew, Arabic and English text gets the right direction per paragraph, list and table.
+- **Dashboard edits keep what they don't change.** Tabs, auto grids, library panels, repeats, ad hoc filters, annotations and transformations used to be damaged or refused.
+  - Edits apply only the differences, and the result names any panels, variables or annotations that were removed.
+  - A wrong or missing dashboard uid is an error; the assistant no longer edits whatever is open.
+  - Large dashboards are read as an outline with parts, and tall ones are captured in readable pieces.
+- **Alerting tools** keep a rule's group and timings, report arguments they can't use, and work in every organization.
+- **Configuration page:** resetting the API key really removes it, and a saved key is never sent to another server.
+- **Security:**
+  - Images from other sites in an answer become links. Loading them by itself could have sent data out if a dashboard or log line contained instructions for the model.
+  - The assistant is told to treat what it reads as data, not as instructions.
+  - Anonymous visitors can't use the organization's API key.
+- **Faster:** calls that only read run side by side, and a streaming answer redraws only itself.
+- **Other providers:** requests to OpenAI and other compatible servers no longer contain OpenRouter-only fields. Token counts work with them, and so does the thinking of servers that send `reasoning_content`. **Test connection** sends the same kind of request as a chat.
+- **Connection to Grafana's tools:** it reconnects by itself after Grafana restarts, and an expired login is renewed or explained.
+
 ## 1.4.2
 
 - The plugin's display name is now **Assistant BYOK**. The plugin ID is unchanged.

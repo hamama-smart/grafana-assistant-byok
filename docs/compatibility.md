@@ -2,7 +2,7 @@
 
 **Supported:** Grafana **13.2 and later**. This is `grafanaDependency: ">=13.2.0"` in `src/plugin.json`.
 
-**Tested** with `dev/compat-test.sh`: 13.2.8, 13.3.3 and 13.4.0, all 25 checks passing, and 13.4.0 served under a sub-path (`SUBPATH=1`) (2026-12-17).
+**Tested** with `dev/compat-test.sh`: 13.2.8, 13.3.3 and 13.4.0, all 38 checks passing, and 13.4.0 served under a sub-path (`SUBPATH=1`) (2026-12-26).
 
 ## Why 13.2 is the minimum
 

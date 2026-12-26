@@ -21,6 +21,9 @@ import { Rule, cleanRules, parseRules } from '../../assistant/rules';
 import { formatTokens, parseTokens } from '../../assistant/budget';
 import { RulesEditor } from '../rules/RulesEditor';
 import { saveOrgRules } from '../chat/SettingsPanel';
+import { resetAssistantCaches } from '../chat/useAssistant';
+import { errorText } from '../errorText';
+import { UsageLimits } from './UsageLimits';
 
 interface ModelRow {
   id: string;
@@ -33,7 +36,19 @@ interface ModelRow {
   defaultContext?: number;
 }
 
-/** A token count input ("128k", "1M"); empty = automatic. */
+/** A model row on the page; `key` tells rows apart while they are edited and removed. */
+type EditedModel = ModelRow & { key: number };
+
+let lastKey = 0;
+const withKey = (m: ModelRow): EditedModel => ({ ...m, key: ++lastKey });
+
+/** "128k" where that is the whole truth, else the exact number. */
+function tokenText(value?: number): string {
+  const short = value ? formatTokens(value) : '';
+  return !value || parseTokens(short) === value ? short : String(value);
+}
+
+/** A token count input ("128k", "1M"); empty = automatic. Text that isn't a number gives NaN. */
 function TokenInput({
   value,
   onChange,
@@ -43,25 +58,30 @@ function TokenInput({
   onChange: (v: number | undefined) => void;
   placeholder?: string;
 }) {
-  const [text, setText] = useState(value ? formatTokens(value) : '');
-  const [invalid, setInvalid] = useState(false);
+  const [text, setText] = useState(tokenText(value));
+  const [shown, setShown] = useState(value);
+  if (!Object.is(shown, value)) {
+    setShown(value);
+    // What the admin typed stays visible while it is invalid.
+    if (!Number.isNaN(value)) {
+      setText(tokenText(value));
+    }
+  }
   return (
     <Input
       value={text}
-      invalid={invalid}
+      invalid={Number.isNaN(value)}
       placeholder={placeholder}
       onChange={(e) => setText(e.currentTarget.value)}
       onBlur={() => {
-        if (!text.trim()) {
-          setInvalid(false);
-          onChange(undefined);
+        if (text === tokenText(value)) {
           return;
         }
-        const n = parseTokens(text);
-        setInvalid(!(n > 0));
-        if (n > 0) {
-          onChange(n);
-          setText(formatTokens(n));
+        const n = text.trim() ? parseTokens(text) : undefined;
+        const next = n === undefined || n > 0 ? n : NaN;
+        onChange(next);
+        if (!Number.isNaN(next)) {
+          setText(tokenText(next));
         }
       }}
     />
@@ -107,10 +127,16 @@ function autoText(tokens?: number): string {
   return tokens && Number.isFinite(tokens) ? `auto (${formatTokens(tokens)})` : 'auto';
 }
 
-function errorText(e: unknown): string {
-  const data = (e as { data?: { error?: string; message?: string } })?.data;
-  return data?.error ?? data?.message ?? (e instanceof Error ? e.message : String(e));
+/** The server part of an API URL. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url.trim()).host;
+  } catch {
+    return url.trim();
+  }
 }
+
+const DEFAULT_URL = 'https://openrouter.ai/api/v1';
 
 interface JsonData {
   providerUrl?: string;
@@ -128,13 +154,17 @@ const EFFORTS = ['none', 'low', 'medium', 'high'].map((e) => ({ label: e, value:
 export default function AppConfig({ plugin }: AppConfigProps) {
   const styles = useStyles2(getStyles);
   const { enabled, pinned, jsonData, secureJsonFields } = plugin.meta;
-  const [providerUrl, setProviderUrl] = useState(jsonData?.providerUrl ?? 'https://openrouter.ai/api/v1');
+  const [providerUrl, setProviderUrl] = useState(jsonData?.providerUrl ?? DEFAULT_URL);
+  const [savedUrl, setSavedUrl] = useState(providerUrl);
   const [apiKey, setApiKey] = useState('');
   const [keySet, setKeySet] = useState(Boolean(secureJsonFields?.apiKey));
-  const [models, setModels] = useState<ModelRow[]>(
-    jsonData?.models?.length
+  // Reset was clicked: the saved key goes away on save, unless a new one is entered.
+  const [keyReset, setKeyReset] = useState(false);
+  const [models, setModels] = useState<EditedModel[]>(() =>
+    (jsonData?.models?.length
       ? jsonData.models
       : [{ id: 'deepseek/deepseek-v4.1-flash-1214', label: 'DeepSeek V4.1 Flash', reasoning: true, vision: true }]
+    ).map(withKey)
   );
   const [defaultModel, setDefaultModel] = useState(jsonData?.defaultModel ?? models[0]?.id);
   const [defaultEffort, setDefaultEffort] = useState(jsonData?.defaultEffort ?? 'low');
@@ -195,16 +225,18 @@ export default function AppConfig({ plugin }: AppConfigProps) {
   const changeModelId = (i: number, id: string) => {
     const known = offeredById.get(id.trim());
     const row = models[i];
+    // A label the admin typed stays; one that came from the previous ID is replaced.
+    const automatic = !row.label || row.label === row.id || row.label === offeredById.get(row.id.trim())?.name;
     updateModel(
       i,
       known
         ? {
             id,
-            label: row.label && row.label !== row.id ? row.label : (known.name ?? id),
+            label: automatic ? (known.name ?? id) : row.label,
             reasoning: known.reasoning,
             vision: known.vision,
           }
-        : { id }
+        : { id, ...(automatic ? { label: '' } : {}) }
     );
   };
 
@@ -212,11 +244,25 @@ export default function AppConfig({ plugin }: AppConfigProps) {
     setStatus(null);
     const clean = models
       .filter((m) => m.id.trim())
-      .map((m) => ({ ...m, id: m.id.trim(), label: m.label.trim() || m.id.trim() }));
+      .map(({ key: _key, ...m }) => ({ ...m, id: m.id.trim(), label: m.label.trim() || m.id.trim() }));
     if (clean.length === 0) {
       setStatus({ ok: false, text: 'Add at least one model.' });
       return;
     }
+    const invalid = clean.find((m) => Number.isNaN(m.contextLength) || Number.isNaN(m.defaultContext));
+    if (invalid) {
+      setStatus({ ok: false, text: `The context size of ${invalid.label} is not a number. Use e.g. 128k or 200000.` });
+      return;
+    }
+    if (keySet && !apiKey && hostOf(providerUrl) !== hostOf(savedUrl)) {
+      // Otherwise the next message would send the old provider's key to the new server.
+      setStatus({
+        ok: false,
+        text: `The saved API key is for ${hostOf(savedUrl)}. To use ${hostOf(providerUrl)}, click Reset next to the key and enter the key for it.`,
+      });
+      return;
+    }
+    const removeKey = keyReset && !apiKey;
     try {
       // Merge into the stored settings so rules saved separately are kept.
       const current = await getBackendSrv().get(`/api/plugins/${PLUGIN_ID}/settings`);
@@ -232,18 +278,26 @@ export default function AppConfig({ plugin }: AppConfigProps) {
           // Rules edited but not saved with their own button are saved too.
           ...(orgDraft ? { orgRules: cleanRules(orgDraft) } : {}),
         },
-        ...(apiKey ? { secureJsonData: { apiKey } } : {}),
+        ...(apiKey || removeKey ? { secureJsonData: { apiKey } } : {}),
       });
       if (apiKey) {
         setKeySet(true);
         setApiKey('');
       }
+      setKeyReset(false);
+      setSavedUrl(providerUrl);
+      resetAssistantCaches();
       if (orgDraft) {
         setOrgRules(cleanRules(orgDraft));
       }
-      setStatus({ ok: true, text: 'Saved. Open conversations pick up the changes after a page reload.' });
+      setStatus({
+        ok: true,
+        text: removeKey
+          ? 'The API key was removed. The assistant can’t answer until you enter one.'
+          : 'If the assistant is open next to this page, close and open it again to see the changes.',
+      });
     } catch (e) {
-      setStatus({ ok: false, text: e instanceof Error ? e.message : 'Saving failed' });
+      setStatus({ ok: false, text: errorText(e) });
     }
   };
 
@@ -258,15 +312,22 @@ export default function AppConfig({ plugin }: AppConfigProps) {
           <Input
             value={providerUrl}
             onChange={(e) => setProviderUrl(e.currentTarget.value)}
-            placeholder="https://openrouter.ai/api/v1"
+            placeholder={DEFAULT_URL}
           />
         </Field>
-        <Field label="API key" className={styles.field}>
+        <Field
+          label="API key"
+          description="Required. If your server needs no key, enter any text."
+          className={styles.field}
+        >
           <SecretInput
             isConfigured={keySet}
             value={apiKey}
             onChange={(e) => setApiKey(e.currentTarget.value)}
-            onReset={() => setKeySet(false)}
+            onReset={() => {
+              setKeySet(false);
+              setKeyReset(true);
+            }}
             placeholder="sk-or-…"
           />
         </Field>
@@ -296,7 +357,7 @@ export default function AppConfig({ plugin }: AppConfigProps) {
       <FieldSet label="Models users can pick">
         <div className={styles.models}>
           {models.map((m, i) => (
-            <div key={i} className={styles.modelCard}>
+            <div key={m.key} className={styles.modelCard}>
               <div className={styles.modelMain}>
                 <Field label="Model ID" className={styles.grow2}>
                   <>
@@ -383,7 +444,7 @@ export default function AppConfig({ plugin }: AppConfigProps) {
               size="sm"
               variant="secondary"
               icon="plus"
-              onClick={() => setModels([...models, { id: '', label: '', reasoning: false, vision: false }])}
+              onClick={() => setModels([...models, withKey({ id: '', label: '', reasoning: false, vision: false })])}
             >
               Add model
             </Button>
@@ -414,8 +475,13 @@ export default function AppConfig({ plugin }: AppConfigProps) {
             rules={orgRules}
             onDraftChange={setOrgDraft}
             onSave={async (rules) => {
-              await saveOrgRules(rules);
+              try {
+                await saveOrgRules(rules);
+              } catch (e) {
+                throw new Error(errorText(e));
+              }
               setOrgRules(rules);
+              resetAssistantCaches();
             }}
             placeholder="e.g. Sensor data is in the “Prod Postgres” data source"
             emptyText="No organization rules."
@@ -432,6 +498,8 @@ export default function AppConfig({ plugin }: AppConfigProps) {
       <div>
         <Button onClick={save}>Save settings</Button>
       </div>
+
+      <UsageLimits saved={(jsonData as { limits?: unknown } | undefined)?.limits} />
     </div>
   );
 }

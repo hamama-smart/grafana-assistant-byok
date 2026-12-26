@@ -1,6 +1,7 @@
 // Calls every assistant tool through the dev-only window.__assistantTools hook
 // and checks the result (see dev/compat-test.sh). Exit code 1 if any check fails.
 //   node dev/compat-test.mjs <version> <datasourceUid> <dashboardUid> <ruleUid> <silenceId>
+import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { chromium } = require('playwright');
@@ -75,6 +76,256 @@ const formValues = () =>
   });
 const path = () => new URL(page.url()).pathname.slice(prefix.length);
 
+// --- dashboards with everything classic JSON has no place for ---------------
+// An edit must leave all of it as it was (see src/assistant/dashboardEdit.ts).
+const admin = async (method, p, body) => {
+  const res = await fetch(`${base}${p}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', Authorization: `Basic ${btoa('admin:admin')}` },
+    body: body && JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new Error(`${method} ${p}: ${res.status} ${await res.text()}`);
+  }
+  return res.json();
+};
+const testdata = (spec = { scenarioId: 'random_walk' }) => ({
+  kind: 'DataQuery',
+  group: 'grafana-testdata-datasource',
+  version: 'v0',
+  datasource: { name: ds },
+  spec,
+});
+const v2Panel = (id, title, transformations = []) => ({
+  kind: 'Panel',
+  spec: {
+    id,
+    title,
+    description: '',
+    links: [],
+    data: {
+      kind: 'QueryGroup',
+      spec: {
+        queries: [{ kind: 'PanelQuery', spec: { refId: 'A', hidden: false, query: testdata() } }],
+        transformations,
+        queryOptions: { maxDataPoints: 50 },
+      },
+    },
+    vizConfig: {
+      kind: 'VizConfig',
+      group: 'timeseries',
+      version: '',
+      spec: { options: {}, fieldConfig: { defaults: { unit: 'short' }, overrides: [] } },
+    },
+  },
+});
+const place = (name, y, extra = {}) => ({
+  kind: 'GridLayoutItem',
+  spec: { x: 0, y, width: 12, height: 6, element: { kind: 'ElementReference', name }, ...extra },
+});
+const autoPlace = (name) => ({ kind: 'AutoGridLayoutItem', spec: { element: { kind: 'ElementReference', name } } });
+const repeat = { mode: 'variable', value: 'host' };
+const onlyIfA = {
+  kind: 'ConditionalRenderingGroup',
+  spec: {
+    visibility: 'show',
+    condition: 'and',
+    items: [{ kind: 'ConditionalRenderingVariable', spec: { variable: 'host', operator: 'notEquals', value: 'zzz' } }],
+  },
+};
+const variableBase = { hide: 'dontHide', skipUrlSync: false };
+const v2Spec = (title, elements, layout) => ({
+  title,
+  description: '',
+  tags: ['compat'],
+  editable: true,
+  cursorSync: 'Crosshair',
+  liveNow: false,
+  preload: true,
+  links: [],
+  timeSettings: {
+    from: 'now-1h',
+    to: 'now',
+    timezone: 'utc',
+    autoRefresh: '',
+    autoRefreshIntervals: ['30s', '7m'],
+    hideTimepicker: false,
+    fiscalYearStartMonth: 2,
+    weekStart: 'monday',
+    nowDelay: '1m',
+  },
+  annotations: [
+    {
+      kind: 'AnnotationQuery',
+      spec: {
+        name: 'Deploys',
+        enable: true,
+        hide: false,
+        iconColor: 'purple',
+        query: testdata({ scenarioId: 'annotations', lines: 3 }),
+      },
+    },
+  ],
+  variables: [
+    {
+      kind: 'CustomVariable',
+      spec: {
+        ...variableBase,
+        name: 'host',
+        query: 'a,b',
+        current: { text: ['a', 'b'], value: ['a', 'b'] },
+        options: [],
+        multi: true,
+        includeAll: true,
+        allowCustomValue: false,
+      },
+    },
+    {
+      kind: 'AdhocVariable',
+      group: 'grafana-testdata-datasource',
+      datasource: { name: ds },
+      spec: {
+        ...variableBase,
+        name: 'filters',
+        baseFilters: [],
+        filters: [{ key: 'a', operator: '=', value: 'b' }],
+        defaultKeys: [],
+        allowCustomValue: true,
+      },
+    },
+    {
+      kind: 'SwitchVariable',
+      spec: { ...variableBase, name: 'details', current: 'on', enabledValue: 'on', disabledValue: 'off' },
+    },
+  ],
+  elements,
+  layout,
+});
+const saveV2 = (uid, spec) =>
+  admin('POST', '/apis/dashboard.grafana.app/v2/namespaces/default/dashboards', {
+    apiVersion: 'dashboard.grafana.app/v2',
+    kind: 'Dashboard',
+    metadata: { name: uid },
+    spec,
+  });
+const shared = (
+  await admin('POST', '/api/library-elements', {
+    name: 'Compat library panel',
+    kind: 1,
+    model: {
+      type: 'timeseries',
+      title: 'Shared',
+      datasource: { type: 'grafana-testdata-datasource', uid: ds },
+      targets: [{ refId: 'A', scenarioId: 'random_walk' }],
+    },
+  })
+).result;
+const library = {
+  kind: 'LibraryPanel',
+  spec: { id: 2, title: 'Shared', libraryPanel: { uid: shared.uid, name: shared.name } },
+};
+const reduce = [
+  { kind: 'Transformation', group: 'reduce', spec: { disabled: true, options: { reducers: ['max'] } } },
+  { kind: 'Transformation', group: 'limit', spec: { disabled: true, options: { limitField: 5 } } },
+];
+const row = (title, items, extra = {}) => ({
+  kind: 'RowsLayoutRow',
+  spec: { title, collapse: false, ...extra, layout: { kind: 'GridLayout', spec: { items } } },
+});
+// The uids start with the first dashboard's, which must not be taken for it.
+await saveV2(
+  `${dash}-rows`,
+  v2Spec(
+    'Compat rows',
+    { 'panel-1': v2Panel(1, 'Repeated', reduce), 'panel-2': library, 'panel-3': v2Panel(3, 'Plain') },
+    {
+      kind: 'RowsLayout',
+      spec: {
+        rows: [
+          row('First', [
+            place('panel-1', 0, { repeat: { ...repeat, direction: 'h', maxPerRow: 2 } }),
+            place('panel-2', 6),
+          ]),
+          row('Host $host', [place('panel-3', 0)], { repeat, conditionalRendering: onlyIfA }),
+        ],
+      },
+    }
+  )
+);
+await saveV2(
+  `${dash}-tabs`,
+  v2Spec(
+    'Compat tabs',
+    { 'panel-1': v2Panel(1, 'In a tab'), 'panel-2': library, 'panel-3': v2Panel(3, 'Automatic') },
+    {
+      kind: 'TabsLayout',
+      spec: {
+        tabs: [
+          {
+            kind: 'TabsLayoutTab',
+            spec: { title: 'One', layout: { kind: 'GridLayout', spec: { items: [place('panel-1', 0)] } } },
+          },
+          {
+            kind: 'TabsLayoutTab',
+            spec: {
+              title: 'Two',
+              conditionalRendering: onlyIfA,
+              layout: {
+                kind: 'AutoGridLayout',
+                spec: {
+                  columnWidthMode: 'wide',
+                  rowHeightMode: 'short',
+                  maxColumnCount: 2,
+                  items: [autoPlace('panel-2'), autoPlace('panel-3')],
+                },
+              },
+            },
+          },
+        ],
+      },
+    }
+  )
+);
+const many = Array.from({ length: 60 }, (_, i) => i + 1);
+await saveV2(
+  `${dash}-large`,
+  v2Spec('Compat large', Object.fromEntries(many.map((i) => [`panel-${i}`, v2Panel(i, `Panel ${i}`)])), {
+    kind: 'GridLayout',
+    spec: { items: many.map((i) => place(`panel-${i}`, (i - 1) * 6)) },
+  })
+);
+// A model that accepts images, so look_at_dashboard is offered (it is never called).
+await admin('POST', '/api/plugins/grafana-assistant-app/settings', {
+  enabled: true,
+  pinned: true,
+  jsonData: { models: [{ id: 'compat', label: 'Compat', reasoning: false, vision: true }], defaultModel: 'compat' },
+});
+/** The open dashboard as Grafana would save it, unsaved changes included (keys sorted). */
+const liveSpec = () =>
+  page.evaluate(() => {
+    const sort = (v) =>
+      Array.isArray(v)
+        ? v.map(sort)
+        : v && typeof v === 'object'
+          ? Object.fromEntries(
+              Object.keys(v)
+                .sort()
+                .map((k) => [k, sort(v[k])])
+            )
+          : v;
+    return sort(JSON.parse(JSON.stringify(window.__grafanaSceneContext.getSaveModel())));
+  });
+/** Where two specs differ, as short paths. */
+const differences = (a, b, at = '') => {
+  if (JSON.stringify(a) === JSON.stringify(b)) {
+    return [];
+  }
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') {
+    return [`${at}: ${JSON.stringify(a)?.slice(0, 60)} -> ${JSON.stringify(b)?.slice(0, 60)}`];
+  }
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => differences(a[k], b[k], `${at}/${k}`));
+};
+
 // Saved state before.
 const before = {
   dashVersion: (await api(`/api/dashboards/uid/${dash}`)).dashboard.version,
@@ -103,6 +354,10 @@ if (!hooked) {
   console.log(JSON.stringify({ version, results, pageErrors }, null, 1));
   process.exit(1);
 }
+// Offered once the model (which accepts images) is known.
+await page
+  .waitForFunction(() => window.__assistantTools.names.includes('look_at_dashboard'), null, { timeout: 10000 })
+  .catch(() => {});
 const names = await page.evaluate(() => window.__assistantTools.names);
 const expected = [
   'get_current',
@@ -120,6 +375,7 @@ const expected = [
   'edit_silence',
   'open_explore',
   'open_notification_policies',
+  'look_at_dashboard',
 ];
 check(
   'all tools offered',
@@ -128,7 +384,15 @@ check(
 );
 
 let r = await run('get_current');
-let cur = JSON.parse(r.text || '{}');
+/** A tool's answer as JSON; empty when it is an error or cut off, so the check fails instead of the script. */
+const json = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+};
+let cur = json(r.text);
 check('get_current: dashboard', cur.kind === 'dashboard' && cur.dashboard?.panels?.[0]?.title === 'Walk', r.text);
 
 r = await run('edit_dashboard', {
@@ -141,6 +405,141 @@ check('edit_dashboard (patch)', !r.isError && titles.some((t) => t.endsWith('Wal
 
 r = await run('open_dashboard', { uid: dash });
 check('open_dashboard', !r.isError && path().startsWith(`/d/${dash}`), path());
+
+// Dashboards whose uid only starts the same are other dashboards.
+r = await run('open_dashboard', { uid: `${dash}-rows` });
+check('open_dashboard: another uid with the same start', !r.isError && path().startsWith(`/d/${dash}-rows`), r.text);
+r = await run('open_dashboard', { uid: `${dash}-nope` });
+check('open_dashboard: unknown uid', r.isError && /no dashboard with uid/i.test(r.text), r.text);
+
+// Small edits: only what was asked changes in the dashboard Grafana would save.
+const editOnly = async (name, uid, operations, expected) => {
+  await run('open_dashboard', { uid });
+  await page.waitForTimeout(1500);
+  const old = await liveSpec();
+  const result = await run('edit_dashboard', { operations });
+  const diff = differences(old, await liveSpec());
+  check(
+    name,
+    !result.isError && diff.length === expected.length && expected.every((e) => diff.some((d) => d.startsWith(e))),
+    `${result.text} | ${diff.join(' ; ')}`
+  );
+  return old;
+};
+const title = (id, value) => ({ op: 'replace', path: `/panels/id=${id}/title`, value });
+const rowsSpec = await editOnly(
+  'edit keeps the library panel, repeats, show/hide rules, variables, annotation and time settings',
+  `${dash}-rows`,
+  [title(3, 'Renamed')],
+  ['/elements/panel-3/spec/title']
+);
+check(
+  '(that dashboard really has them)',
+  rowsSpec.elements['panel-2'].kind === 'LibraryPanel' &&
+    rowsSpec.layout.spec.rows[0].spec.layout.spec.items[0].spec.repeat?.value === 'host' &&
+    rowsSpec.layout.spec.rows[1].spec.repeat?.value === 'host' &&
+    rowsSpec.layout.spec.rows[1].spec.conditionalRendering &&
+    ['AdhocVariable', 'SwitchVariable'].every((k) => rowsSpec.variables.some((x) => x.kind === k)) &&
+    rowsSpec.annotations.some((a) => a.spec.name === 'Deploys') &&
+    rowsSpec.timeSettings.weekStart === 'monday' &&
+    rowsSpec.elements['panel-1'].spec.data.spec.transformations.length === 2,
+  JSON.stringify(rowsSpec)
+);
+const firstItem = '/layout/spec/rows/0/spec/layout/spec/items/0/spec';
+await editOnly(
+  'edit resizes a repeated panel and changes a panel with transformations',
+  `${dash}-rows`,
+  [
+    { op: 'replace', path: '/panels/id=1/gridPos/h', value: 5 },
+    { op: 'replace', path: '/panels/id=1/fieldConfig/defaults/unit', value: 'percent' },
+  ],
+  [`${firstItem}/height`, '/elements/panel-1/spec/vizConfig/spec/fieldConfig/defaults/unit']
+);
+await editOnly(
+  'edit keeps tabs and auto grid',
+  `${dash}-tabs`,
+  [title(1, 'Renamed')],
+  ['/elements/panel-1/spec/title']
+);
+r = await run('edit_dashboard', {
+  operations: [{ op: 'add', path: '/panels/id=1/gridPos', value: { x: 0, y: 0, w: 6, h: 4 } }],
+});
+check('edit refuses gridPos in a dashboard with tabs', r.isError && /layout/.test(r.text), r.text);
+r = await run('edit_dashboard', {
+  operations: [
+    { op: 'add', path: '/panels/-', value: { id: 9, type: 'text', title: 'Added', options: { content: 'x' } } },
+    { op: 'add', path: '/layout/spec/tabs/1/spec/layout/spec/items/-', value: autoPlace('panel-9') },
+  ],
+});
+let live = await liveSpec();
+check(
+  'edit adds a panel to a tab',
+  !r.isError && live.elements['panel-9'] && live.layout.spec.tabs?.[1].spec.layout.spec.items.length === 3,
+  r.text
+);
+
+await run('open_dashboard', { uid: `${dash}-rows` });
+r = await run('edit_dashboard', {
+  operations: [
+    {
+      op: 'add',
+      path: '/annotations/list/-',
+      value: {
+        name: 'Restarts',
+        datasource: { type: 'grafana-testdata-datasource', uid: ds },
+        target: { scenarioId: 'annotations', lines: 1 },
+      },
+    },
+    { op: 'remove', path: '/templating/list/name=details' },
+    { op: 'add', path: '/templating/list/-', value: { type: 'constant', name: 'env', query: 'prod' } },
+    { op: 'add', path: '/panels/id=3/transformations/-', value: { id: 'limit', options: { limitField: 9 } } },
+    { op: 'remove', path: '/panels/id=2' },
+  ],
+});
+live = await liveSpec();
+check(
+  'edit adds an annotation, variable and transformation, and removes a variable and a panel',
+  !r.isError &&
+    live.annotations.some((a) => a.spec.name === 'Restarts' && a.spec.query.spec.lines === 1) &&
+    live.annotations.some((a) => a.spec.name === 'Deploys') &&
+    live.variables.map((x) => x.spec.name).join() === 'host,filters,env' &&
+    live.elements['panel-3'].spec.data.spec.transformations[0]?.group === 'limit' &&
+    !live.elements['panel-2'] &&
+    /Removed panel: 2 "Shared"/.test(r.text) &&
+    /Removed variables: details/.test(r.text),
+  r.text
+);
+
+await run('open_dashboard', { uid: `${dash}-large` });
+r = await run('get_current');
+cur = json(r.text);
+check(
+  'get_current: outline of a large dashboard',
+  r.text.length < 20000 && cur.dashboard?.panels?.length === 60,
+  r.text
+);
+r = await run('get_current', { panel_ids: [60] });
+check('get_current: one panel in full', json(r.text).panels?.[0]?.targets?.length === 1, r.text);
+
+// Works under a sub-path too, and splits tall dashboards into readable parts.
+r = await run('look_at_dashboard', { part: 2 });
+const size = await page.evaluate(async (src) => {
+  const img = new Image();
+  img.src = src;
+  await img.decode().catch(() => {});
+  return { width: img.width, height: img.height };
+}, r.image ?? '');
+check(
+  'look_at_dashboard: part of a tall dashboard',
+  !r.isError && /part 2 of/.test(r.text) && /60 panels|panels\)/.test(r.text) && size.height > 0 && size.height <= 1500,
+  `${r.text} ${JSON.stringify(size)}`
+);
+if (process.env.SHOTS && r.image) {
+  writeFileSync(`${process.env.SHOTS}/part2.jpg`, Buffer.from(r.image.split(',')[1], 'base64'));
+}
+await run('open_dashboard', { uid: dash });
+r = await run('look_at_dashboard', { panel: 'Walk' });
+check('look_at_dashboard: one panel', !r.isError && /panel "Walk"/.test(r.text) && r.image, r.text);
 
 r = await run('create_dashboard', {
   dashboard: {
@@ -167,7 +566,7 @@ check(
 
 r = await run('open_alert_rule', { uid: rule });
 await page.waitForTimeout(1500);
-cur = JSON.parse((await run('get_current')).text || '{}');
+cur = json((await run('get_current')).text);
 check(
   'open_alert_rule + get_current (view)',
   !r.isError &&
@@ -202,7 +601,7 @@ check(
   !r.isError && v?.evaluateFor === '10m' && v?.labels?.some((l) => l.key === 'severity'),
   `${path()} ${r.text} ${JSON.stringify({ for: v?.evaluateFor, uid: v?.uid, labels: v?.labels })}`
 );
-cur = JSON.parse((await run('get_current')).text || '{}');
+cur = json((await run('get_current')).text);
 check('get_current (rule form)', cur.kind === 'alert_rule' && cur.form?.evaluateFor === '10m', cur.kind);
 
 r = await run('open_contact_point', { name: 'Compat webhook' });
@@ -229,7 +628,7 @@ check(
   !r.isError && v?.items?.[0]?.disableResolveMessage === true && v?.items?.[0]?.settings?.url,
   JSON.stringify(v?.items?.[0] ?? null)
 );
-cur = JSON.parse((await run('get_current')).text || '{}');
+cur = json((await run('get_current')).text);
 check(
   'get_current (contact point form)',
   cur.kind === 'contact_point' && cur.form?.integrations?.[0]?.type === 'webhook',
@@ -257,7 +656,7 @@ check('open_silence', !r.isError && path().includes(`/alerting/silence/${silence
 
 r = await run('open_explore', { datasource_uid: ds, queries: [{ scenarioId: 'random_walk' }], from: 'now-30m' });
 await page.waitForTimeout(1500);
-cur = JSON.parse((await run('get_current')).text || '{}');
+cur = json((await run('get_current')).text);
 check(
   'open_explore + get_current (explore)',
   !r.isError && path().startsWith('/explore') && cur.kind === 'explore',

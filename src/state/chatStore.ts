@@ -4,11 +4,27 @@
 
 import { COMPACT_STEP, Compaction, modelHistory } from '../assistant/compaction';
 import { useSyncExternalStore } from 'react';
-import { ACTIVE_CHAT_ID_KEY } from '../constants';
-import { ChatMessage, Step, StoppedError, runAgent, AgentDeps } from '../assistant/agent';
+import { ACTIVE_CHAT_ID_KEY, PLUGIN_BASE_URL } from '../constants';
+import {
+  AgentDeps,
+  ChatMessage,
+  FailedError,
+  INTERRUPTED_NOTE,
+  STOPPED_NOTE,
+  Step,
+  StoppedError,
+  closeAnswer,
+  runAgent,
+} from '../assistant/agent';
+import { CONTEXT_MARKER } from '../assistant/budget';
 import { PageContext, contextForPrompt } from '../assistant/context';
 import {
   Conversation,
+  Exchange,
+  MAX_VERSIONS,
+  Version,
+  bare,
+  conversationsKey,
   deleteConversation,
   loadConversations,
   newConversation,
@@ -16,6 +32,7 @@ import {
   titleFrom,
 } from '../assistant/storage';
 import { ChatContextItem, chipOf, formatItem, mergeItems } from '../sdk/contextItems';
+import { beat, isRunning } from './heartbeat';
 
 /** What callers pass when opening the assistant (SDK openAssistant / sidebar props). */
 export interface OpenRequest {
@@ -35,6 +52,14 @@ export interface ChatState {
   current: Conversation;
   /** Steps of the reply being generated, if any. */
   live: Step[] | null;
+  /** The conversation that reply belongs to (another one may be on screen). */
+  liveId: string | null;
+  /** Shown while waiting to ask a busy provider again. */
+  notice: string | null;
+  /** The older messages are being summarized on request. */
+  compacting: boolean;
+  /** The last message of this conversation is being edited; `draft` was in the composer before. */
+  editing: { id: string; draft: string } | null;
   /** Context derived from the page the user is on (dashboard/panel). */
   context: PageContext | null;
   /** True when the user removed the page context chip. */
@@ -65,7 +90,8 @@ export interface SendEnv {
     contextSize?: number;
     mode: string;
     skill?: string;
-    context: string[];
+    /** The provider is busy: what to tell the user (null: it answered). */
+    onNotice: (notice: string | null) => void;
   }) => Promise<AgentDeps>;
   /**
    * Summarizes older messages when the conversation (plus `next`) gets close
@@ -80,7 +106,15 @@ export interface SendEnv {
   snapshot?: () => Promise<string>;
 }
 
+const DRAW_MS = 40;
+
+/** The error of an answer the user stopped. */
+export const STOPPED = 'Stopped.';
+
 type Listener = () => void;
+
+/** The user is on the assistant's full page, not on the page the context is about. */
+const onOwnPage = () => window.location.pathname.includes(PLUGIN_BASE_URL);
 
 /** After a page reload the conversation that was on screen continues, if it was used this recently. */
 export const RESUME_WITHIN_MS = 6 * 3600 * 1000;
@@ -100,6 +134,8 @@ export class ChatStore {
   private listeners = new Set<Listener>();
   private abort: AbortController | null = null;
   private handledRequests = new Set<string>();
+  /** The conversation being answered, as last saved. */
+  private running: Conversation | null = null;
 
   constructor(
     private login: string,
@@ -110,6 +146,10 @@ export class ChatStore {
       conversations,
       current: resumable(conversations, storage) ?? newConversation(),
       live: null,
+      liveId: null,
+      notice: null,
+      compacting: false,
+      editing: null,
       context: null,
       contextDismissed: false,
       contextPinned: false,
@@ -122,6 +162,25 @@ export class ChatStore {
   }
 
   getState = (): ChatState => this.state;
+
+  /**
+   * Follows what other tabs save: the list, and the conversation on screen when
+   * nothing is being answered here. Returns the function that stops it.
+   */
+  watchOtherTabs(target: Window = window): () => void {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== conversationsKey(this.login)) {
+        return;
+      }
+      const conversations = loadConversations(this.login, this.storage);
+      const { current } = this.state;
+      const stored = conversations.find((c) => c.id === current.id);
+      const newer = stored && stored.rev !== current.rev && stored.updatedAt >= current.updatedAt;
+      this.set({ conversations, ...(newer && !this.busy && !this.state.editing ? { current: stored } : {}) });
+    };
+    target.addEventListener('storage', onStorage);
+    return () => target.removeEventListener('storage', onStorage);
+  }
 
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
@@ -149,9 +208,28 @@ export class ChatStore {
     }
   }
 
-  get busy() {
-    return this.state.live !== null;
+  /** Another tab is writing this conversation's last answer. */
+  answeredElsewhere(id: string): boolean {
+    return id !== this.running?.id && isRunning(id, this.storage);
   }
+
+  get busy() {
+    return this.state.live !== null || this.state.compacting;
+  }
+
+  /** Saves with a new revision. If another tab saved the conversation meanwhile, this one becomes a copy. */
+  private save(c: Conversation): Conversation {
+    const stored = loadConversations(this.login, this.storage).find((x) => x.id === c.id);
+    const conflict = stored?.rev !== undefined && stored.rev !== c.rev;
+    const saved: Conversation = {
+      ...c,
+      ...(conflict ? { id: newConversation().id } : {}),
+      rev: Math.random().toString(36).slice(2, 10),
+    };
+    this.conversationsSaved = saveConversation(this.login, saved, this.storage);
+    return saved;
+  }
+  private conversationsSaved: Conversation[] = [];
 
   setModel(model: string) {
     this.set({ model });
@@ -223,21 +301,90 @@ export class ChatStore {
   }
 
   newChat() {
-    if (!this.busy) {
-      this.set({ current: newConversation(), attached: [], skill: undefined });
-    }
+    this.set({ current: newConversation(), attached: [], skill: undefined, ...this.endEdit() });
   }
 
   select(id: string) {
-    const c = this.state.conversations.find((x) => x.id === id);
-    if (c && !this.busy) {
-      this.set({ current: c });
+    if (id === this.state.current.id) {
+      return;
+    }
+    const c =
+      this.running?.id === id
+        ? this.running
+        : (loadConversations(this.login, this.storage).find((x) => x.id === id) ??
+          this.state.conversations.find((x) => x.id === id));
+    if (c) {
+      this.set({ current: c, ...this.endEdit() });
     }
   }
 
-  remove(id: string) {
+  /** Deletes a conversation; `restore` brings it back. The one being answered can't be deleted. */
+  remove(id: string): Conversation | undefined {
+    if (this.running?.id === id) {
+      return undefined;
+    }
+    const removed = this.state.conversations.find((c) => c.id === id);
     const conversations = deleteConversation(this.login, id, this.storage);
-    this.set({ conversations, current: this.state.current.id === id ? newConversation() : this.state.current });
+    const open = this.state.current.id === id;
+    this.set({ conversations, ...(open ? { current: newConversation(), ...this.endEdit() } : {}) });
+    return removed;
+  }
+
+  restore(c: Conversation) {
+    this.set({ conversations: saveConversation(this.login, c, this.storage) });
+  }
+
+  rename(id: string, title: string) {
+    const name = title.replace(/\s+/g, ' ').trim();
+    const c = loadConversations(this.login, this.storage).find((x) => x.id === id);
+    if (!c || !name || this.running?.id === id) {
+      return;
+    }
+    const saved = this.save({ ...c, title: name });
+    this.set({
+      conversations: this.conversationsSaved,
+      ...(this.state.current.id === id ? { current: saved } : {}),
+    });
+  }
+
+  /** Puts the last message in the composer to change it and ask again. */
+  startEdit() {
+    const { current, input, editing } = this.state;
+    const last = current.exchanges[current.exchanges.length - 1];
+    if (last && !this.busy) {
+      this.set({
+        editing: { id: current.id, draft: editing ? editing.draft : input },
+        input: last.user,
+        focusTick: this.state.focusTick + 1,
+      });
+    }
+  }
+
+  cancelEdit() {
+    this.set(this.endEdit());
+  }
+
+  /** Leaves edit mode and puts back what was in the composer before. */
+  private endEdit(): Partial<ChatState> {
+    const { editing } = this.state;
+    return editing ? { editing: null, input: editing.draft } : {};
+  }
+
+  /** Shows another answer to the last message (after a retry or edit). */
+  showVersion(index: number) {
+    const c = this.state.current;
+    const last = c.exchanges[c.exchanges.length - 1];
+    const v = last?.versions?.[index];
+    if (!v || this.busy) {
+      return;
+    }
+    const exchange: Exchange = { ...v.exchange, versions: last.versions, version: index };
+    const saved = this.save({
+      ...c,
+      exchanges: [...c.exchanges.slice(0, -1), exchange],
+      messages: [...c.messages.slice(0, last.messagesBefore ?? 0), ...v.messages],
+    });
+    this.set({ current: saved, conversations: this.conversationsSaved });
   }
 
   stop() {
@@ -252,21 +399,23 @@ export class ChatStore {
     const conversation = this.state.current;
     const controller = new AbortController();
     this.abort = controller;
-    this.set({ live: [{ kind: 'tool', id: 'compact', name: COMPACT_STEP, args: '{}', status: 'running' }] });
+    this.set({ compacting: true });
     try {
       const next = await env.compact(conversation, { force: true }, controller.signal);
       if (!next) {
         return false;
       }
-      const updated: Conversation = { ...conversation, compaction: next, updatedAt: Date.now() };
-      const conversations = saveConversation(this.login, updated, this.storage);
-      this.set({ conversations, current: updated });
+      const updated = this.save({ ...conversation, compaction: next, updatedAt: Date.now() });
+      this.set({
+        conversations: this.conversationsSaved,
+        ...(this.state.current.id === conversation.id ? { current: updated } : {}),
+      });
       return true;
     } catch {
       return false;
     } finally {
       this.abort = null;
-      this.set({ live: null });
+      this.set({ compacting: false });
     }
   }
 
@@ -282,13 +431,10 @@ export class ChatStore {
       this.handledRequests.add(req.requestId);
     }
     if (req.chatId && req.chatId !== this.state.current.id) {
-      const target = this.state.conversations.find((c) => c.id === req.chatId);
-      if (target && !this.busy) {
-        this.set({ current: target });
-      }
+      this.select(req.chatId);
     } else if (!req.chatId && !req.appendContext && (req.prompt || req.context?.length) && !this.busy) {
       // A new request starts a new conversation unless it continues one.
-      this.set({ current: newConversation(), attached: [] });
+      this.set({ current: newConversation(), attached: [], ...this.endEdit() });
     }
     if (req.mode) {
       this.setMode(req.mode);
@@ -312,73 +458,110 @@ export class ChatStore {
     }
   }
 
-  /** Sends a message. With `retry`, the last exchange is replaced instead of added. */
-  async send(text: string, env: SendEnv, opts: { retry?: boolean; origin?: string } = {}) {
+  /**
+   * Sends a message. With `retry`, the last exchange is asked again (with the
+   * same context) and its earlier answers stay available as versions. Only a
+   * message typed in the composer (`typed`) clears the composer.
+   */
+  async send(text: string, env: SendEnv, opts: { retry?: boolean; origin?: string; typed?: boolean } = {}) {
     const content = text.trim();
     if (!content || this.busy) {
       return;
     }
     let base = this.state.current;
-    let attached = this.state.attached;
-    if (opts.retry && base.exchanges.length) {
-      const last = base.exchanges[base.exchanges.length - 1];
-      base = {
-        ...base,
-        messages: base.messages.slice(0, last.messagesBefore ?? base.messages.length),
-        exchanges: base.exchanges.slice(0, -1),
-      };
-      attached = [];
+    const last = opts.retry ? base.exchanges[base.exchanges.length - 1] : undefined;
+    let versions: Version[] = [];
+    // Retries reuse the first attempt's context, whatever page is open now.
+    let reuse: string | undefined;
+    if (last) {
+      const before = last.messagesBefore ?? base.messages.length;
+      const sent = base.messages[before]?.content;
+      reuse = typeof sent === 'string' ? (sent.split(CONTEXT_MARKER)[1] ?? '') : undefined;
+      versions = last.versions ?? [{ exchange: bare(last), messages: base.messages.slice(before) }];
+      base = { ...base, messages: base.messages.slice(0, before), exchanges: base.exchanges.slice(0, -1) };
       if (base.compaction && base.compaction.upTo > base.messages.length) {
         base = { ...base, compaction: undefined };
       }
     }
-    const pageContext = this.state.context;
-    const contextBlocks = [...(pageContext ? [contextForPrompt(pageContext)] : []), ...attached.map(formatItem)];
-    if (this.state.attachScreen && env.snapshot) {
-      try {
-        const snap = await env.snapshot();
-        if (snap) {
-          contextBlocks.push(`What's on screen right now (including unsaved changes):\n${snap}`);
-        }
-      } catch {
-        // attach nothing
-      }
-    }
+    const retrying = reuse !== undefined;
+    const pageContext = retrying ? (last?.context ?? null) : this.state.context;
+    const attached = retrying ? [] : this.state.attached;
+    let contextBlocks = retrying
+      ? [reuse!].filter(Boolean)
+      : [...(pageContext ? [contextForPrompt(pageContext, onOwnPage())] : []), ...attached.map(formatItem)];
     const history = base.messages;
-    const userMessage: ChatMessage = {
+    const attachScreen = !retrying && this.state.attachScreen && Boolean(env.snapshot);
+    const { model, effort, contextSize, mode, skill } = this.state;
+    let exchange: Exchange = {
+      user: content,
+      steps: [],
+      context: pageContext ?? undefined,
+      attachments: retrying ? last?.attachments : attached.map((i) => chipOf(i).label),
+      origin: last?.origin ?? opts.origin,
+      messagesBefore: history.length,
+      model,
+      mode,
+      pending: true,
+    };
+    const messageFor = (): ChatMessage => ({
       role: 'user',
-      content: contextBlocks.length ? `${content}\n\n[Context]\n${contextBlocks.join('\n\n')}` : content,
-    };
-    const pending: Conversation = {
-      ...base,
-      title: base.title || titleFrom(content),
-      updatedAt: Date.now(),
-      exchanges: [
-        ...base.exchanges,
-        {
-          user: content,
-          steps: [],
-          context: pageContext ?? undefined,
-          attachments: attached.map((i) => chipOf(i).label),
-          origin: opts.origin,
-          messagesBefore: history.length,
-          model: this.state.model,
-          mode: this.state.mode,
-        },
-      ],
-    };
+      content: contextBlocks.length ? `${content}${CONTEXT_MARKER}${contextBlocks.join('\n\n')}` : content,
+    });
+    let userMessage = messageFor();
+    let compaction = base.compaction;
+    let steps: Step[] = [];
     const controller = new AbortController();
     this.abort = controller;
-    this.set({ current: pending, live: [], attached: [], input: '' });
 
-    let steps: Step[] = [];
-    let added: ChatMessage[] = [];
-    let usage: Conversation['exchanges'][number]['usage'];
-    let error: string | undefined;
-    let limitReached: boolean | undefined;
-    let stoppedMessages: ChatMessage[] | undefined;
-    let compaction = base.compaction;
+    // Saved at once and after every round, so a reload or crash doesn't lose the question or the work.
+    const checkpoint = (added: ChatMessage[]) => {
+      const kept: ChatMessage[] = [userMessage, ...closeAnswer(added, '', INTERRUPTED_NOTE, 'Not run: interrupted.')];
+      const next: Conversation = {
+        ...(this.running ?? base),
+        title: base.title || titleFrom(content),
+        updatedAt: Date.now(),
+        messages: [...history, ...kept],
+        compaction,
+        exchanges: [
+          ...base.exchanges,
+          {
+            ...exchange,
+            steps: steps.filter((s) => s.kind !== 'tool' || s.status !== 'running'),
+            ...(versions.length ? { versions, version: versions.length } : {}),
+          },
+        ],
+      };
+      const from = this.running?.id ?? base.id;
+      const saved = this.save(next);
+      this.running = saved;
+      this.set({
+        conversations: this.conversationsSaved,
+        liveId: saved.id,
+        ...(this.state.current.id === from ? { current: saved } : {}),
+      });
+    };
+    // Tokens arrive faster than the screen needs them: draw at most every 40 ms.
+    let draw: ReturnType<typeof setTimeout> | undefined;
+    const show = (s: Step[]) => {
+      steps = s;
+      draw ??= setTimeout(() => {
+        draw = undefined;
+        this.set({ live: steps });
+      }, DRAW_MS);
+    };
+    const stopBeat = beat(() => this.running?.id ?? base.id, this.storage);
+    this.set({ live: [], editing: null, ...(opts.typed ? { input: '' } : {}), ...(retrying ? {} : { attached: [] }) });
+    checkpoint([]);
+
+    let kept: ChatMessage[];
     try {
+      if (attachScreen) {
+        const snap = await env.snapshot!().catch(() => '');
+        if (snap && !controller.signal.aborted) {
+          contextBlocks = [...contextBlocks, `What's on screen right now (including unsaved changes):\n${snap}`];
+          userMessage = messageFor();
+        }
+      }
       // Auto-compaction: summarize older messages if the context is getting full.
       if (env.compact) {
         const step: Step = { kind: 'tool', id: 'compact', name: COMPACT_STEP, args: '{}', status: 'running' };
@@ -395,8 +578,8 @@ export class ChatStore {
           );
           if (next) {
             compaction = next;
-            steps = [{ ...step, status: 'done', result: next.summary }];
-            this.set({ live: steps, current: { ...this.state.current, compaction: next } });
+            show([{ ...step, status: 'done', result: next.summary }]);
+            checkpoint([]);
           } else if (shown) {
             this.set({ live: [] });
           }
@@ -411,57 +594,68 @@ export class ChatStore {
       }
       const compactSteps = steps;
       const deps = await env.makeDeps({
-        model: this.state.model,
-        effort: this.state.effort,
-        contextSize: this.state.contextSize,
-        mode: this.state.mode,
-        skill: this.state.skill,
-        context: contextBlocks,
+        model,
+        effort,
+        contextSize,
+        mode,
+        skill,
+        onNotice: (notice) => this.set({ notice }),
       });
       const result = await runAgent(
         [...modelHistory(history, compaction), userMessage],
         deps,
-        (s) => {
-          steps = [...compactSteps, ...s];
-          if (this.state.current.id === pending.id) {
-            this.set({ live: steps });
-          }
-        },
-        controller.signal
+        (s) => show([...compactSteps, ...s]),
+        controller.signal,
+        Date.now,
+        checkpoint
       );
-      added = result.added;
-      usage = result.usage;
-      limitReached = result.limitReached;
+      kept = result.added;
+      exchange = {
+        ...exchange,
+        usage: result.usage,
+        ...(result.limitReached ? { limitReached: true } : {}),
+        ...(result.cutOff ? { cutOff: true } : {}),
+      };
     } catch (e) {
-      error = controller.signal.aborted ? 'Stopped.' : e instanceof Error ? e.message : String(e);
-      if (e instanceof StoppedError) {
-        // The model keeps what it did before the user stopped it.
-        stoppedMessages = e.added;
-        usage = e.usage.promptTokens || e.usage.completionTokens ? e.usage : undefined;
-      }
+      const message = e instanceof Error ? e.message : String(e);
+      const partial = e instanceof StoppedError || e instanceof FailedError ? e : undefined;
+      const usage = partial?.usage;
+      kept =
+        partial?.added ??
+        closeAnswer([], '', controller.signal.aborted ? STOPPED_NOTE : `[This answer failed here: ${message}]`, '');
+      exchange = {
+        ...exchange,
+        error: controller.signal.aborted ? STOPPED : message,
+        usage: usage && (usage.promptTokens || usage.completionTokens) ? usage : undefined,
+      };
     }
-    const exchanges = [...pending.exchanges];
-    exchanges[exchanges.length - 1] = {
-      ...exchanges[exchanges.length - 1],
-      steps,
-      error,
-      usage,
-      ...(limitReached ? { limitReached } : {}),
-    };
-    const finished: Conversation = {
-      ...pending,
+    // Nothing is running any more, whatever the steps said when it ended.
+    steps = steps.map((s) => (s.kind === 'tool' && s.status === 'running' ? { ...s, status: 'error' as const } : s));
+    exchange = { ...exchange, steps, pending: undefined };
+    const messages = [userMessage, ...kept];
+    if (versions.length) {
+      const all = [...versions, { exchange, messages }].slice(-MAX_VERSIONS);
+      exchange = { ...exchange, versions: all, version: all.length - 1 };
+    }
+    const from = this.running?.id ?? base.id;
+    const finished = this.save({
+      ...(this.running ?? base),
       updatedAt: Date.now(),
-      messages: stoppedMessages
-        ? [...history, userMessage, ...stoppedMessages]
-        : error
-          ? history
-          : [...history, userMessage, ...added],
+      messages: [...history, ...messages],
       compaction,
-      exchanges,
-    };
-    const conversations = saveConversation(this.login, finished, this.storage);
+      exchanges: [...base.exchanges, exchange],
+    });
+    clearTimeout(draw);
+    stopBeat();
     this.abort = null;
-    this.set({ conversations, current: finished, live: null });
+    this.running = null;
+    this.set({
+      conversations: this.conversationsSaved,
+      live: null,
+      liveId: null,
+      notice: null,
+      ...(this.state.current.id === from ? { current: finished } : {}),
+    });
   }
 }
 
@@ -471,6 +665,7 @@ let store: ChatStore | null = null;
 export function getChatStore(login: string): ChatStore {
   if (!store) {
     store = new ChatStore(login);
+    store.watchOtherTabs();
   }
   return store;
 }

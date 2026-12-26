@@ -71,6 +71,7 @@ Events `open-extension-sidebar` / `toggle-extension-sidebar` / `close-extension-
 | Models users can pick (ID, label, supports reasoning), default model, default reasoning effort | plugin Configuration page | admins |
 | Organization rules: a list, each can be turned off (added to every conversation) | Configuration page, or the chat's settings view | admins |
 | Which models accept images (enables `look_at_dashboard`, screenshots taken in the browser) | Configuration page | admins |
+| Monthly usage limits, in US dollars or tokens: a default for everyone and limits per user | Configuration page | admins |
 | Personal rules: a list, each can be turned off | chat's settings view (Grafana user storage) | each user |
 | Model, mode and reasoning effort (off / low / medium / high) per conversation | composer | each user |
 
@@ -78,11 +79,12 @@ Events `open-extension-sidebar` / `toggle-extension-sidebar` / `close-extension-
 
 | Endpoint | Used by | Implementation |
 |---|---|---|
-| `api/v1/usage/limits/prompt` | SDK `checkLimits` (core) | ✅ no limits (BYOK) |
+| `api/v1/usage/limits/prompt` | SDK `checkLimits` (core) | ✅ the user's monthly limit; `limit: 0` means none |
 | `api/v1/settings/terms` | SDK terms | ✅ accepted |
 | `api/events/chats/{chatId}` | SDK chat events | 🟡 accepted, not stored |
 | `api/v2/investigations`, `api/v1/durable-agents`, grots, lens | investigations, durable agents | ⛔ Cloud backend; answer `501` so callers degrade |
-| *(ours)* `chat/completions` (stream), `config` | our UI, inline assistant | ✅ OpenRouter proxy with admin-allowed models, reasoning effort, org rules |
+| *(ours)* `chat/completions` (stream), `config` | our UI, inline assistant | ✅ provider proxy with admin-allowed models, reasoning effort, org rules; `402` with `code: "usage_limit"` when the user's monthly limit is reached |
+| *(ours)* `usage`, `usage/all` (admins) | our UI | ✅ the user's own, and everyone's, usage this month |
 
 ## Not replaceable (Grafana Cloud backend features)
 

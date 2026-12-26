@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/stretchr/testify/assert"
@@ -36,6 +37,8 @@ func call(t *testing.T, a *App, method, path, body string, user *backend.User) *
 	mux.ServeHTTP(rec, req)
 	return rec
 }
+
+var alice = &backend.User{Login: "alice", Role: "Viewer"}
 
 func TestSettingsDefaults(t *testing.T) {
 	s, err := loadSettings(backend.AppInstanceSettings{})
@@ -109,6 +112,11 @@ func TestUpstreamRequest(t *testing.T) {
 func TestChatStreamsFromProvider(t *testing.T) {
 	var got map[string]any
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			// Asked for the price, as this provider doesn't report the cost.
+			http.NotFound(w, r)
+			return
+		}
 		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
 		assert.Equal(t, "Bearer secret", r.Header.Get("Authorization"))
 		_ = json.NewDecoder(r.Body).Decode(&got)
@@ -118,7 +126,7 @@ func TestChatStreamsFromProvider(t *testing.T) {
 	defer provider.Close()
 
 	a := newTestApp(t, `{"providerUrl":"`+provider.URL+`/v1","models":[{"id":"m"}]}`, "secret")
-	rec := call(t, a, http.MethodPost, "/chat/completions", `{"model":"m","messages":[{"role":"user","content":"x"}]}`, nil)
+	rec := call(t, a, http.MethodPost, "/chat/completions", `{"model":"m","messages":[{"role":"user","content":"x"}]}`, alice)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
 	assert.Contains(t, rec.Body.String(), `"content":"hi"`)
@@ -127,11 +135,11 @@ func TestChatStreamsFromProvider(t *testing.T) {
 
 func TestChatErrors(t *testing.T) {
 	a := newTestApp(t, `{"models":[{"id":"m"}]}`, "")
-	assert.Equal(t, http.StatusServiceUnavailable, call(t, a, http.MethodPost, "/chat/completions", `{}`, nil).Code)
+	assert.Equal(t, http.StatusServiceUnavailable, call(t, a, http.MethodPost, "/chat/completions", `{}`, alice).Code)
 
 	a = newTestApp(t, `{"models":[{"id":"m"}]}`, "k")
-	assert.Equal(t, http.StatusBadRequest, call(t, a, http.MethodPost, "/chat/completions", `{"model":"other","messages":[{}]}`, nil).Code)
-	assert.Equal(t, http.StatusBadRequest, call(t, a, http.MethodPost, "/chat/completions", `not json`, nil).Code)
+	assert.Equal(t, http.StatusBadRequest, call(t, a, http.MethodPost, "/chat/completions", `{"model":"other","messages":[{}]}`, alice).Code)
+	assert.Equal(t, http.StatusBadRequest, call(t, a, http.MethodPost, "/chat/completions", `not json`, alice).Code)
 
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusPaymentRequired)
@@ -139,9 +147,87 @@ func TestChatErrors(t *testing.T) {
 	}))
 	defer provider.Close()
 	a = newTestApp(t, `{"providerUrl":"`+provider.URL+`","models":[{"id":"m"}]}`, "k")
-	rec := call(t, a, http.MethodPost, "/chat/completions", `{"messages":[{"role":"user","content":"x"}]}`, nil)
+	rec := call(t, a, http.MethodPost, "/chat/completions", `{"messages":[{"role":"user","content":"x"}]}`, alice)
 	assert.Equal(t, http.StatusBadGateway, rec.Code)
 	assert.Contains(t, rec.Body.String(), "Insufficient credits")
+}
+
+func TestChatNeedsSignIn(t *testing.T) {
+	a := newTestApp(t, `{"models":[{"id":"m"}]}`, "k")
+	for _, u := range []*backend.User{nil, {Role: "Viewer"}} {
+		assert.Equal(t, http.StatusForbidden, call(t, a, http.MethodPost, "/chat/completions", `{"messages":[{}]}`, u).Code)
+	}
+}
+
+func TestChatReportsProviderStatus(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer provider.Close()
+	a := newTestApp(t, `{"providerUrl":"`+provider.URL+`","models":[{"id":"m"}]}`, "k")
+	rec := call(t, a, http.MethodPost, "/chat/completions", `{"messages":[{"role":"user","content":"x"}]}`, alice)
+	var out struct{ Status, RetryAfter int }
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	assert.Equal(t, 429, out.Status)
+	assert.Equal(t, 7, out.RetryAfter)
+}
+
+func TestChatReportsBrokenStream(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler) // drops the connection
+	}))
+	defer provider.Close()
+	a := newTestApp(t, `{"providerUrl":"`+provider.URL+`","models":[{"id":"m"}]}`, "k")
+	rec := call(t, a, http.MethodPost, "/chat/completions", `{"messages":[{"role":"user","content":"x"}]}`, alice)
+	assert.Contains(t, rec.Body.String(), `"content":"hi"`)
+	assert.Contains(t, rec.Body.String(), "broke off")
+}
+
+func TestRequestFieldsPerProvider(t *testing.T) {
+	msgs := []json.RawMessage{json.RawMessage(`{"role":"user","content":"x"}`)}
+	a := newTestApp(t, `{"providerUrl":"https://api.openai.com/v1","models":[{"id":"m","reasoning":true}]}`, "k")
+	body, err := a.upstreamRequest(chatRequest{Effort: "high", Messages: msgs})
+	require.NoError(t, err)
+	assert.Equal(t, "high", body["reasoning_effort"])
+	assert.NotContains(t, body, "reasoning")
+	assert.NotContains(t, body, "usage")
+	assert.Equal(t, map[string]bool{"include_usage": true}, body["stream_options"])
+
+	// OpenAI's reasoning models refuse max_tokens.
+	body, err = a.upstreamRequest(chatRequest{MaxTokens: 50, Messages: msgs})
+	require.NoError(t, err)
+	assert.Equal(t, 50, body["max_completion_tokens"])
+	assert.NotContains(t, body, "max_tokens")
+	b := newTestApp(t, `{"providerUrl":"http://localhost:11434/v1","models":[{"id":"m"}]}`, "k")
+	body, err = b.upstreamRequest(chatRequest{MaxTokens: 50, Messages: msgs})
+	require.NoError(t, err)
+	assert.Equal(t, 50, body["max_tokens"])
+
+	assert.True(t, isOpenRouter("https://openrouter.ai/api/v1"))
+	assert.False(t, isOpenRouter("https://notopenrouter.ai/v1"))
+}
+
+func TestModelListFailureIsRetriedSoon(t *testing.T) {
+	fail := true
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[{"id":"m","context_length":200000}]}`)
+	}))
+	defer provider.Close()
+	var p providerModels
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.Empty(t, p.contextLengths(cancelled, provider.Client(), provider.URL, ""))
+	assert.Less(t, time.Until(p.next), 2*time.Minute)
+	fail = false
+	p.next = time.Time{}
+	assert.Equal(t, 200000, p.contextLengths(cancelled, provider.Client(), provider.URL, "")["m"], "a closed page doesn't cancel the lookup")
 }
 
 func TestSDKEndpoints(t *testing.T) {
@@ -230,7 +316,10 @@ func TestProviderCheck(t *testing.T) {
 				_, _ = io.WriteString(w, `{"error":{"message":"not a valid model ID"}}`)
 				return
 			}
-			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"OK"}}]}`)
+			// The check asks for what a chat needs: a stream and tools.
+			assert.Equal(t, true, body["stream"])
+			assert.NotEmpty(t, body["tools"])
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		}
 	}))
 	defer provider.Close()

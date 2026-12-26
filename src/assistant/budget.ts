@@ -10,7 +10,8 @@ import type { ChatMessage } from './agent';
 /** Rough token cost of one screenshot. */
 export const IMAGE_TOKENS = 1000;
 const CHARS_PER_TOKEN = 4;
-const CONTEXT_MARKER = '\n\n[Context]\n';
+/** Separates what the user typed from the context sent with it. */
+export const CONTEXT_MARKER = '\n\n[Context]\n';
 
 let ratio = 1;
 
@@ -37,9 +38,19 @@ function rawTokens(text: string): number {
   return text ? Math.ceil(text.length / CHARS_PER_TOKEN) : 0;
 }
 
+// Tool definitions are large and don't change; the meter estimates them on every keystroke.
+const objectTokens = new WeakMap<object, number>();
+
 export function estimateTokens(value: unknown): number {
-  const text = typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value);
-  return Math.round(rawTokens(text) * ratio);
+  if (value && typeof value === 'object') {
+    let raw = objectTokens.get(value);
+    if (raw === undefined) {
+      raw = rawTokens(JSON.stringify(value));
+      objectTokens.set(value, raw);
+    }
+    return Math.round(raw * ratio);
+  }
+  return Math.round(rawTokens(value === undefined ? '' : String(value)) * ratio);
 }
 
 function partsOf(m: ChatMessage): { text: number; context: number; toolResult: number; images: number } {
@@ -171,8 +182,17 @@ const DROP_NOTE: ChatMessage = {
   content: '(Earlier parts of this conversation were left out to fit the context window.)',
 };
 
-function isUserText(m: ChatMessage) {
-  return m.role === 'user' && typeof m.content === 'string';
+/** Notes added for the model as user messages (a summary, the call limit); they don't start a turn. */
+export const SYNTHETIC = [
+  '[Summary of the earlier part',
+  '(The tool call limit for this answer',
+  '(Earlier parts of this',
+];
+
+export function isUserText(m: ChatMessage) {
+  return (
+    m.role === 'user' && typeof m.content === 'string' && !SYNTHETIC.some((x) => (m.content as string).startsWith(x))
+  );
 }
 
 /**
@@ -189,9 +209,11 @@ export function fitMessages(messages: ChatMessage[], budget: number): FitResult 
   if (total <= budget) {
     return { messages: out, shortened, dropped };
   }
+  // The summary of older messages (auto-compaction) always stays.
+  const head = out[0]?.role === 'user' && String(out[0].content).startsWith(SYNTHETIC[0]) ? 1 : 0;
   const lastUser = () => {
     for (let i = out.length - 1; i >= 0; i--) {
-      if (isUserText(out[i]) && out[i] !== DROP_NOTE) {
+      if (isUserText(out[i])) {
         return i;
       }
     }
@@ -206,13 +228,24 @@ export function fitMessages(messages: ChatMessage[], budget: number): FitResult 
       shortened++;
     }
   };
-  // 1. Older tool results.
+  // 1. Older tool results, and page snapshots sent with older messages.
   for (let i = 0; i < lastUser() && total > budget; i++) {
     shorten(i);
+    const m = out[i];
+    const at = isUserText(m) ? (m.content as string).indexOf(CONTEXT_MARKER) : -1;
+    if (at !== -1 && m.content.length - at > SHORT_KEEP + CONTEXT_MARKER.length + 100) {
+      const before = messageTokens(m);
+      out[i] = {
+        role: 'user',
+        content: (m.content as string).slice(0, at + CONTEXT_MARKER.length + SHORT_KEEP) + TRIM_NOTE,
+      };
+      total -= before - messageTokens(out[i]);
+      shortened++;
+    }
   }
   // 2. Oldest exchanges (keep tool calls and their results together).
   while (total > budget) {
-    const start = out[0] === DROP_NOTE ? 1 : 0;
+    const start = out[head] === DROP_NOTE ? head + 1 : head;
     const tail = lastUser();
     let next = -1;
     for (let i = start + 1; i < tail; i++) {
@@ -230,8 +263,8 @@ export function fitMessages(messages: ChatMessage[], budget: number): FitResult 
     const removed = out.slice(start, next);
     dropped += removed.length;
     total -= messagesTokens(removed);
-    out = [DROP_NOTE, ...out.slice(next)];
-    if (start === 0) {
+    out = [...out.slice(0, head), DROP_NOTE, ...out.slice(next)];
+    if (start === head) {
       total += messageTokens(DROP_NOTE);
     }
     if (next === tail) {

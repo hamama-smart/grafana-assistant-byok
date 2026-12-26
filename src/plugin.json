@@ -56,6 +56,12 @@
       }
     ]
   },
+  "iam": {
+    "permissions": [
+      { "action": "users:read", "scope": "global.users:*" },
+      { "action": "serviceaccounts:read", "scope": "serviceaccounts:*" }
+    ]
+  },
   "extensions": {
     "addedComponents": [
       {

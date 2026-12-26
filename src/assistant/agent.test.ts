@@ -1,4 +1,15 @@
-import { AgentDeps, ChatMessage, MAX_TOOL_ROUNDS, STOPPED_NOTE, Step, StoppedError, runAgent, truncate } from './agent';
+import {
+  AgentDeps,
+  ChatMessage,
+  EMPTY_ANSWER,
+  FailedError,
+  MAX_TOOL_ROUNDS,
+  STOPPED_NOTE,
+  Step,
+  StoppedError,
+  runAgent,
+  truncate,
+} from './agent';
 import { AssistantTurn } from './stream';
 
 const text = (content: string, reasoning = ''): AssistantTurn => ({ content, reasoning, toolCalls: [] });
@@ -217,6 +228,59 @@ describe('runAgent', () => {
     expect(added.some((m) => m.role === 'user')).toBe(false);
     expect(added[1]).toEqual({ role: 'tool', tool_call_id: 's1', content: 'A screenshot was shown.' });
     expect(steps.find((st) => st.kind === 'tool')).toMatchObject({ image: 'data:image/jpeg;base64,AAA' });
+  });
+
+  it('keeps the work done when the model fails later', async () => {
+    const { d } = deps([call('c1', 'list_datasources')]);
+    const complete = d.complete;
+    let n = 0;
+    d.complete = async (m, onUpdate, signal) => {
+      if (++n === 2) {
+        onUpdate(text('So far'));
+        throw new Error('Overloaded');
+      }
+      return complete(m, onUpdate, signal);
+    };
+    const e = await runAgent(user, d, () => {}, new AbortController().signal).catch((x) => x);
+    expect(e).toBeInstanceOf(FailedError);
+    expect(e.message).toBe('Overloaded');
+    expect(e.added.map((m: ChatMessage) => m.role)).toEqual(['assistant', 'tool', 'assistant']);
+    expect(e.added[2].content).toMatch(/^So far\n\n\[This answer failed here/);
+  });
+
+  it('does not run a call whose arguments were cut off, and keeps the history valid', async () => {
+    const callTool = jest.fn();
+    const { d, seen } = deps([call('c1', 'create_dashboard', '{"title":"a'), text('sorry')], callTool);
+    await runAgent(user, d, () => {}, new AbortController().signal);
+    expect(callTool).not.toHaveBeenCalled();
+    const [asked, result] = seen[1].slice(1) as [Extract<ChatMessage, { role: 'assistant' }>, ChatMessage];
+    expect(asked.tool_calls![0].function.arguments).toBe('{}');
+    expect(result.content).toMatch(/not complete JSON/);
+  });
+
+  it('reports an empty answer, and one cut off at the output limit', async () => {
+    const signal = new AbortController().signal;
+    await expect(runAgent(user, deps([text('')]).d, () => {}, signal)).rejects.toThrow(EMPTY_ANSWER);
+    const cut = await runAgent(user, deps([{ ...text('half'), finishReason: 'length' }]).d, () => {}, signal);
+    expect(cut.cutOff).toBe(true);
+  });
+
+  it('runs neighbouring read-only calls together and keeps the results in order', async () => {
+    let running = 0;
+    let most = 0;
+    const { d, seen } = deps(
+      [{ content: '', reasoning: '', toolCalls: ['a', 'b', 'c'].flatMap((id) => call(id, id).toolCalls) }, text('ok')],
+      async (name) => {
+        most = Math.max(most, ++running);
+        await new Promise((r) => setTimeout(r, name === 'a' ? 20 : 1));
+        running--;
+        return { text: name, isError: false };
+      }
+    );
+    d.canRunTogether = (name) => name !== 'c';
+    await runAgent(user, d, () => {}, new AbortController().signal);
+    expect(most).toBe(2);
+    expect(seen[1].filter((m) => m.role === 'tool').map((m) => m.content)).toEqual(['a', 'b', 'c']);
   });
 
   it('truncates large tool results', () => {

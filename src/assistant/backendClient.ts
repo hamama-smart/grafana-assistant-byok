@@ -6,6 +6,7 @@ import { getBackendSrv } from '@grafana/runtime';
 import { lastValueFrom } from 'rxjs';
 import { PLUGIN_ID, grafanaPath } from '../constants';
 import { Rule, parseRules } from './rules';
+import { sessionFetch } from './sessionFetch';
 import { AssistantTurn, SSEParser, applyChunk, emptyTurn } from './stream';
 
 const BASE = `/api/plugins/${PLUGIN_ID}/resources`;
@@ -47,53 +48,162 @@ export interface CompletionRequest {
   maxTokens?: number;
 }
 
+/** The provider is busy or briefly unreachable; the request is tried again after `delayMs`. */
+export interface RetryInfo {
+  attempt: number;
+  delayMs: number;
+  message: string;
+}
+
+export const LOST_CONNECTION = 'The connection to the model was lost before the answer was finished.';
+const SESSION_EXPIRED = 'Your Grafana session has expired. Reload the page and sign in again.';
+const MAX_ATTEMPTS = 4;
+/** Provider errors that usually pass: rate limits and overload. */
+const TRANSIENT = new Set([408, 429, 500, 502, 503, 504, 520, 522, 524, 529]);
+
+class RequestError extends Error {
+  constructor(
+    message: string,
+    readonly transient: boolean,
+    readonly retryAfterMs?: number
+  ) {
+    super(message);
+  }
+}
+
+async function errorFrom(res: Response): Promise<RequestError> {
+  if (res.status === 401) {
+    return new RequestError(SESSION_EXPIRED, false);
+  }
+  let message = `The assistant backend returned ${res.status}`;
+  // Our backend answers 502 for every provider error and says which one it was.
+  let status = res.status;
+  let retryAfterMs: number | undefined;
+  try {
+    const body = await res.json();
+    const detail =
+      body?.detail?.error?.metadata?.raw ?? body?.detail?.error?.message ?? body?.detail?.message ?? undefined;
+    const error = body?.error ?? body?.message;
+    const text = typeof error === 'string' ? error.replace(/\.?$/, '.') : '';
+    message =
+      [text, typeof detail === 'string' && detail && `Provider’s message: ${detail}`].filter(Boolean).join(' ') ||
+      message;
+    if (typeof body?.status === 'number') {
+      status = body.status;
+    }
+    if (typeof body?.retryAfter === 'number') {
+      retryAfterMs = body.retryAfter * 1000;
+    }
+  } catch {
+    // keep the status message
+  }
+  return new RequestError(message, TRANSIENT.has(status), retryAfterMs);
+}
+
+function wait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', stop);
+      resolve();
+    }, ms);
+    if (signal.aborted) {
+      stop();
+    } else {
+      signal.addEventListener('abort', stop, { once: true });
+    }
+  });
+}
+
 /**
  * Streams one completion. Calls `onUpdate` with the turn so far and resolves
- * with the final turn. Rejects with the provider's message on errors.
+ * with the final turn. Rejects with the provider's message on errors. Rate
+ * limits and outages are retried while nothing has arrived yet.
  */
 export async function streamCompletion(
+  req: CompletionRequest,
+  onUpdate: (turn: AssistantTurn) => void,
+  signal: AbortSignal,
+  onRetry?: (info: RetryInfo | null) => void
+): Promise<AssistantTurn> {
+  for (let attempt = 1; ; attempt++) {
+    let started = false;
+    try {
+      return await streamOnce(
+        req,
+        (turn) => {
+          if (!started) {
+            started = true;
+            onRetry?.(null);
+          }
+          onUpdate(turn);
+        },
+        signal
+      );
+    } catch (e) {
+      const transient = e instanceof RequestError && e.transient;
+      if (signal.aborted || started || !transient || attempt >= MAX_ATTEMPTS) {
+        throw e;
+      }
+      const backoff = 1000 * 2 ** (attempt - 1) * (0.75 + Math.random() / 2);
+      const delayMs = Math.round(Math.min(30000, Math.max(e.retryAfterMs ?? 0, backoff)));
+      onRetry?.({ attempt, delayMs, message: e.message });
+      await wait(delayMs, signal);
+    }
+  }
+}
+
+async function streamOnce(
   req: CompletionRequest,
   onUpdate: (turn: AssistantTurn) => void,
   signal: AbortSignal
 ): Promise<AssistantTurn> {
   const started = performance.now();
-  const res = await fetch(grafanaPath(`${BASE}/chat/completions`), {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify({
-      model: req.model,
-      effort: req.effort,
-      messages: req.messages,
-      tools: req.tools?.length ? req.tools : undefined,
-      max_tokens: req.maxTokens,
-    }),
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let message = `The assistant backend returned ${res.status}`;
-    try {
-      const body = await res.json();
-      const detail = body?.detail?.error?.message ?? body?.detail?.message;
-      const error = typeof body?.error === 'string' ? body.error.replace(/\.?$/, '.') : '';
-      message = [error, detail && `Provider’s message: ${detail}`].filter(Boolean).join(' ') || message;
-    } catch {
-      // keep the status message
+  let res: Response;
+  try {
+    res = await sessionFetch(grafanaPath(`${BASE}/chat/completions`), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({
+        model: req.model,
+        effort: req.effort,
+        messages: req.messages,
+        tools: req.tools?.length ? req.tools : undefined,
+        max_tokens: req.maxTokens,
+      }),
+      signal,
+    });
+  } catch (e) {
+    if (signal.aborted) {
+      throw e;
     }
-    throw new Error(message);
+    throw new RequestError('Grafana can’t be reached. Check your connection.', true);
+  }
+  if (!res.ok || !res.body) {
+    throw await errorFrom(res);
   }
   let firstToken: number | undefined;
+  let complete = false;
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   const parser = new SSEParser();
   let turn = emptyTurn();
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+    let next;
+    try {
+      next = await reader.read();
+    } catch (e) {
+      throw signal.aborted ? e : new Error(LOST_CONNECTION);
     }
-    for (const data of parser.push(decoder.decode(value, { stream: true }))) {
+    // The last event may come without its closing blank line.
+    const text = next.done ? '\n\n' : decoder.decode(next.value, { stream: true });
+    for (const data of parser.push(text)) {
       if (data === '[DONE]') {
+        complete = true;
         continue;
       }
       let chunk: unknown;
@@ -102,9 +212,9 @@ export async function streamCompletion(
       } catch {
         continue;
       }
-      const err = (chunk as { error?: { message?: string } }).error;
+      const err = (chunk as { error?: { message?: string } | string }).error;
       if (err) {
-        throw new Error(err.message ?? 'The model returned an error');
+        throw new Error((typeof err === 'string' ? err : err.message) || 'The model returned an error.');
       }
       const before = turn;
       turn = applyChunk(turn, chunk);
@@ -116,6 +226,12 @@ export async function streamCompletion(
       }
       onUpdate(turn);
     }
+    if (next.done) {
+      break;
+    }
+  }
+  if (!complete && !turn.finishReason) {
+    throw new Error(LOST_CONNECTION);
   }
   if (turn.usage) {
     const end = performance.now();

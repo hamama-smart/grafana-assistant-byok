@@ -20,6 +20,8 @@ node dev/shot.mjs /d/<uid> /tmp/s.png --ask "Summarize this dashboard"   # scrip
 - `GRAFANA_DEV_PASSWORD`: the admin password.
 - `LLM_APP`: a different `GF_PLUGINS_PREINSTALL_SYNC` entry for the LLM app.
 
+**Without a provider key:** `node dev/mock-provider.mjs` runs a small OpenAI-compatible server with scripted answers (charts, tables, slow and broken streams, provider errors). Set it as the provider URL; the words that start each scenario are in its `SCENARIOS` list.
+
 **Don't copy alerting from a real Grafana into this one** without first replacing its contact points. Otherwise the dev Grafana sends real notifications.
 
 **Compatibility checks**

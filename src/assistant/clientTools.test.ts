@@ -12,17 +12,26 @@ import {
   provisionedRefusal,
   onDashboardPath,
   silenceChanges,
+  durationText,
+  holds,
+  navigate,
   ruleFormChanges,
   safeGrafanaPath,
 } from './clientTools';
 import { classicToV2 } from './dashboardJson';
 
+const realFetch = global.fetch;
+afterEach(() => {
+  global.fetch = realFetch;
+});
+
 // A router that moves to the pushed path (tools wait until the page changed).
-const router = { path: '/d/abc' };
+const router = { path: '/d/abc', stuck: false, redirect: '' };
 jest.mock('@grafana/runtime', () => ({
+  config: { namespace: 'org-7', bootData: { user: { orgId: 7 } } },
   locationService: {
     push: jest.fn((p: string) => {
-      router.path = p.split('?')[0];
+      router.path = router.stuck ? router.path : router.redirect || p.split('?')[0];
     }),
     getLocation: () => ({ pathname: router.path, search: '?x=1' }),
   },
@@ -35,7 +44,7 @@ const signal = new AbortController().signal;
 describe('client tools', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    router.path = '/d/abc';
+    Object.assign(router, { path: '/d/abc', stuck: false, redirect: '' });
   });
 
   it('only navigates to in-app paths', async () => {
@@ -52,6 +61,7 @@ describe('client tools', () => {
     expect(dashboardToOpen('update_dashboard', '{"uid":"new1","url":"/d/new1/kit4"}', '/d/abc')).toBe('/d/new1/kit4');
     expect(dashboardToOpen('update_dashboard', '{"uid":"abc"}', '/d/abc/x')).toBeNull();
     expect(dashboardToOpen('update_dashboard', 'saved: "uid": "z9"', '/')).toBe('/d/z9');
+    expect(dashboardToOpen('update_dashboard', '{"uid":"node"}', '/d/node-exporter/x')).toBe('/d/node');
     expect(dashboardToOpen('search_dashboards', '{"uid":"x"}', '/')).toBeNull();
   });
 
@@ -148,10 +158,11 @@ describe('client tools', () => {
       width: 800,
       height: 400,
       description: 'panel "pH"',
+      scale: 1,
     }));
     const tool = buildClientTools({ capture }).find((t) => t.definition.function.name === 'look_at_dashboard')!;
     const result = await tool.run({ panel: 'pH' }, signal);
-    expect(capture).toHaveBeenCalledWith({ panel: 'pH' }, signal);
+    expect(capture).toHaveBeenCalledWith({ panel: 'pH', part: undefined }, signal);
     expect(result).toMatchObject({ isError: false, image: 'data:image/jpeg;base64,AAA' });
     expect(result.text).toContain('panel "pH"');
     capture.mockRejectedValueOnce(new Error('No panel matches "x"'));
@@ -250,6 +261,12 @@ describe('client tools', () => {
     expect(durationMs('1h30m')).toBe(5400000);
     expect(durationMs('1d')).toBe(86400000);
     expect(durationMs('soon')).toBeUndefined();
+    expect(durationMs('30min')).toBe(1800000);
+    expect(durationMs('2 hours')).toBe(7200000);
+    expect(durationMs('1 hour and 30 minutes')).toBe(5400000);
+    expect(durationMs('2h soon')).toBeUndefined();
+    expect(durationMs('1M')).toBeUndefined();
+    expect(durationText(5400000)).toBe('1h30m');
   });
 
   it('merges contact point integrations and builds silence and Explore values', () => {
@@ -277,6 +294,7 @@ describe('client tools', () => {
       '"queries":[{"refId":"A","datasource":{"uid":"pg","type":"grafana-postgresql-datasource"},"rawSql":"select 1"}]'
     );
     expect(url).toContain('"range":{"from":"now-24h","to":"now"}');
+    expect(url).toMatch(/&orgId=7$/);
   });
 
   it('gives new stat and gauge panels a neutral threshold, keeping set ones and existing panels', () => {
@@ -368,5 +386,217 @@ describe('onDashboardPath', () => {
     locationService.push('/d/abc/x');
     expect(onDashboardPath('abc')).toBe(true);
     expect(onDashboardPath('other')).toBe(false);
+    // Another dashboard whose uid only starts the same.
+    locationService.push('/d/node-exporter/x');
+    expect(onDashboardPath('node')).toBe(false);
+    locationService.push('/d/a%20b');
+    expect(onDashboardPath('a b')).toBe(true);
+  });
+});
+
+describe('JSON Patch', () => {
+  const doc = { title: 't', panels: [{ id: 4, targets: [{ refId: 'A' }] }] };
+  const add = (path: string, value: unknown = 1) => applyPatch<any>(doc, [{ op: 'add', path, value }]);
+
+  it('creates a missing list when something is appended to it', () => {
+    expect(add('/templating/list/-').templating).toEqual({ list: [1] });
+    expect(add('/panels/id=4/transformations/-').panels[0].transformations).toEqual([1]);
+    expect(add('/time/from', 'now-1h').time).toEqual({ from: 'now-1h' });
+  });
+
+  it('selects items by name and refId too', () => {
+    expect(add('/panels/id=4/targets/refId=A/hide', true).panels[0].targets[0].hide).toBe(true);
+    expect(() => add('/templating/list/name=x/label')).toThrow('needs a list');
+  });
+
+  it('refuses paths that lead nowhere instead of ignoring them', () => {
+    for (const path of ['/panels/7/title', '/panels/5', '/panels/title', '/title/x', 'panels', '/options/-1/-/x']) {
+      expect(() => add(path)).toThrow();
+    }
+    expect(() => applyPatch(doc, [{ op: 'remove', path: '/panels/1' }])).toThrow('There is no item 1');
+    expect(() => applyPatch(doc, [{ op: 'remove', path: '/refresh' }])).toThrow('Path not found');
+    expect(() => applyPatch(doc, [{ op: 'replace', path: '/title' }])).toThrow('"value" is missing');
+  });
+
+  it('never reaches the prototype', () => {
+    expect(() => add('/__proto__/zz')).toThrow('Invalid path');
+    expect(() => add('/constructor/prototype/zz')).toThrow('Invalid path');
+    expect(({} as Record<string, unknown>).zz).toBeUndefined();
+  });
+});
+
+describe('navigation', () => {
+  beforeEach(() => Object.assign(router, { path: '/d/abc', stuck: false, redirect: '' }));
+
+  it('says whether the page really changed', async () => {
+    expect(await navigate('/alerting/list?x=1', signal, { timeoutMs: 1 })).toBe(true);
+    router.stuck = true;
+    expect(await navigate('/explore', signal, { timeoutMs: 1 })).toBe(false);
+    expect(await navigate('/', signal, { timeoutMs: 1 })).toBe(false);
+  });
+
+  it('accepts redirects in navigate_to and reports where the user ended up', async () => {
+    router.redirect = '/connections/datasources';
+    const tool = buildClientTools({}).find((t) => t.definition.function.name === 'navigate_to')!;
+    expect(await tool.run({ path: '/datasources' }, signal)).toEqual({
+      text: 'Opened /datasources (the page is /connections/datasources)',
+      isError: false,
+    });
+  });
+});
+
+/** The mutation API of whatever dashboard is open: `specs` by uid. */
+function liveApi(specs: Record<string, Record<string, unknown>>) {
+  const applied: Array<{ spec: any; validate: boolean }> = [];
+  return {
+    applied,
+    getAvailableCommands: () => ['ADD_PANEL', 'GET_SPEC', 'APPLY_SPEC', 'GET_DASHBOARD_INFO'],
+    getPayloadSchema: () => null,
+    execute: jest.fn(async (m: { type: string; payload: any }) => {
+      const uid = router.path.split('/')[2];
+      if (m.type === 'GET_SPEC') {
+        return specs[uid] ? { success: true, data: { spec: specs[uid] } } : { success: false, error: 'none' };
+      }
+      if (m.type === 'APPLY_SPEC') {
+        applied.push(m.payload);
+      }
+      return { success: true, data: { uid } };
+    }),
+  };
+}
+const toolOf = (api: ReturnType<typeof liveApi>, name: string) =>
+  buildClientTools({ mutationApi: api }).find((t) => t.definition.function.name === name)!;
+const answer = (status: number, body: unknown) =>
+  jest.fn(async () => ({ ok: status < 400, status, json: async () => body }) as Response);
+const specOf = (title: string, panels = 1) =>
+  classicToV2({
+    title,
+    panels: Array.from({ length: panels }, (_, i) => ({
+      id: i + 1,
+      type: 'stat',
+      title: `Panel ${i + 1}`,
+      targets: [{ refId: 'A', expr: 'x'.repeat(400) }],
+    })),
+  }).spec;
+
+describe('dashboard tools', () => {
+  beforeEach(() => Object.assign(router, { path: '/d/node-exporter', stuck: false, redirect: '' }));
+  const rename = [{ op: 'replace', path: '/title', value: 'New' }];
+
+  it('opens the dashboard with exactly this uid before editing it', async () => {
+    const api = liveApi({ 'node-exporter': specOf('Exporter'), node: specOf('Node') });
+    global.fetch = answer(200, { dashboard: { title: 'Node', panels: [{ id: 1 }] } });
+    const result = await toolOf(api, 'edit_dashboard').run({ uid: 'node', operations: rename }, signal);
+    expect(result.isError).toBe(false);
+    expect(router.path).toBe('/d/node');
+  });
+
+  it('does nothing when the dashboard does not exist', async () => {
+    const api = liveApi({ 'node-exporter': specOf('Exporter') });
+    global.fetch = answer(404, {});
+    for (const name of ['edit_dashboard', 'open_dashboard']) {
+      const result = await toolOf(api, name).run({ uid: 'nope', operations: rename }, signal);
+      expect(result).toMatchObject({ isError: true, text: expect.stringContaining('no dashboard with uid "nope"') });
+    }
+    expect(router.path).toBe('/d/node-exporter');
+    expect(api.applied).toEqual([]);
+  });
+
+  it('does not edit while another dashboard is still the live one', async () => {
+    jest.useFakeTimers();
+    try {
+      const api = liveApi({ 'node-exporter': specOf('Same'), node: specOf('Same') });
+      const execute = api.execute.getMockImplementation()!;
+      api.execute.mockImplementation(async (m) =>
+        m.type === 'GET_DASHBOARD_INFO' ? { success: true, data: { uid: 'node-exporter' } } : execute(m)
+      );
+      global.fetch = answer(200, { dashboard: { title: 'Same', panels: [{ id: 1 }] } });
+      const running = toolOf(api, 'edit_dashboard').run({ uid: 'node', operations: rename }, signal);
+      await jest.advanceTimersByTimeAsync(20000);
+      expect(await running).toMatchObject({ isError: true, text: expect.stringContaining('did not finish loading') });
+      expect(api.applied).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("skips Grafana's check when it would drop parts of the dashboard", async () => {
+    const api = liveApi({ 'node-exporter': { ...specOf('Exporter'), prompts: [{ title: 'Why?' }] } });
+    await toolOf(api, 'edit_dashboard').run({ operations: rename }, signal);
+    expect(api.applied[0]).toMatchObject({ validate: false, spec: { title: 'New', prompts: [{ title: 'Why?' }] } });
+  });
+
+  it('says so when nothing was changed', async () => {
+    const api = liveApi({ 'node-exporter': specOf('Exporter') });
+    const run = (op: object) => toolOf(api, 'edit_dashboard').run({ operations: [op] }, signal);
+    expect((await run({ op: 'replace', path: '/title', value: 'Exporter' })).text).toContain('Nothing to change');
+    expect(await run({ op: 'add', path: '/panels/id=1/colour', value: 'red' })).toMatchObject({
+      isError: true,
+      text: expect.stringContaining('/panels/id=1/colour'),
+    });
+    expect(api.applied).toEqual([]);
+  });
+
+  it('shows a large dashboard as an outline and its panels on request', async () => {
+    const api = liveApi({ 'node-exporter': specOf('Exporter', 60) });
+    const read = (args = {}) => toolOf(api, 'get_current').run(args, signal);
+    const whole = await read();
+    expect(whole.text.length).toBeLessThan(20000);
+    expect(JSON.parse(whole.text).dashboard.panels).toHaveLength(60);
+    expect(JSON.parse((await read({ panel_ids: [60] })).text).panels[0].targets[0].expr).toHaveLength(400);
+    expect(JSON.parse((await read({ path: '/panels/id=2/title' })).text).value).toBe('Panel 2');
+    expect((await read({ path: '/panels/id=99' })).isError).toBe(true);
+    const outline = JSON.parse(whole.text).dashboard;
+    expect((await toolOf(api, 'edit_dashboard').run({ dashboard: outline }, signal)).isError).toBe(true);
+    expect(api.applied).toEqual([]);
+  });
+});
+
+describe('alerting arguments', () => {
+  it("keeps a rule's grouping, timings and mute timings when the contact point changes", () => {
+    const current = {
+      contactPoints: {
+        grafana: { selectedContactPoint: 'a', overrideGrouping: true, groupBy: ['x'], muteTimeIntervals: ['night'] },
+      },
+    };
+    expect(ruleFormChanges({ contact_point: 'b' }, current).contactPoints).toMatchObject({
+      grafana: { selectedContactPoint: 'b', overrideGrouping: true, groupBy: ['x'], muteTimeIntervals: ['night'] },
+    });
+  });
+
+  it('refuses integrations that do not exist, and accepts an index sent as text', () => {
+    const items = [{ type: 'webhook', settings: { url: 'u' } }];
+    expect(() => mergeIntegrations(items, [{ index: 1, settings: {} }])).toThrow('Existing ones: 0 (webhook)');
+    expect(() => mergeIntegrations(items, [{ remove: true }])).toThrow('give its index');
+    expect(mergeIntegrations(items, [{ index: '0', settings: { url: 'v' } }])).toMatchObject([
+      { settings: { url: 'v' } },
+    ]);
+  });
+
+  it('refuses silence times it cannot read', () => {
+    expect(() => silenceChanges({ duration: 'a while' })).toThrow("can't be read");
+    expect(() => silenceChanges({ ends_at: 'tomorrow-ish' })).toThrow('is not a date');
+    expect(() => silenceChanges({ starts_at: '2026-01-02T00:00:00Z', ends_at: '2026-01-01T00:00:00Z' })).toThrow();
+    expect(silenceChanges({ starts_at: '2026-01-02T00:00:00Z', duration: '30 min' })).toEqual({
+      startsAt: '2026-01-02T00:00:00.000Z',
+      endsAt: '2026-01-02T00:30:00.000Z',
+      duration: '30m',
+    });
+  });
+
+  it('checks that a form kept what was filled in, whatever it adds itself', () => {
+    expect(holds([{ __id: '1', type: 'email' }], [{ type: 'email' }])).toBe(true);
+    expect(holds([{ type: 'email' }, {}], [{ type: 'email' }])).toBe(false);
+    expect(holds({ name: '' }, { name: 'x' })).toBe(false);
+  });
+
+  it("looks for contact points in the user's organization, and tells a refusal from a wrong name", async () => {
+    const open = buildClientTools({}).find((t) => t.definition.function.name === 'open_contact_point')!;
+    const fetched = answer(200, { items: [] });
+    global.fetch = fetched;
+    expect((await open.run({ name: 'x' }, signal)).text).toContain('No contact point named "x"');
+    expect(String((fetched.mock.calls as unknown[][])[0][0])).toContain('/namespaces/org-7/receivers');
+    global.fetch = answer(403, {});
+    expect((await open.run({ name: 'x' }, signal)).text).toContain("isn't allowed");
   });
 });

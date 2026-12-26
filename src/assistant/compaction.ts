@@ -3,7 +3,7 @@
 // summary plus the recent messages. The full history stays in the chat.
 
 import type { ChatMessage } from './agent';
-import { messagesTokens } from './budget';
+import { isUserText, messagesTokens } from './budget';
 
 export interface Compaction {
   summary: string;
@@ -30,10 +30,6 @@ export function modelHistory(messages: ChatMessage[], compaction?: Compaction): 
     return messages;
   }
   return [{ role: 'user', content: `${SUMMARY_INTRO}\n${compaction.summary}` }, ...messages.slice(compaction.upTo)];
-}
-
-function isUserText(m: ChatMessage) {
-  return m.role === 'user' && typeof m.content === 'string';
 }
 
 /**

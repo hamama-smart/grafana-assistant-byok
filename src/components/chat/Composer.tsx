@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { css, cx } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
-import { Dropdown, Icon, IconButton, IconName, Menu, useStyles2 } from '@grafana/ui';
+import { Button, Dropdown, Icon, IconButton, IconName, Menu, useStyles2 } from '@grafana/ui';
 import { testIds } from '../testIds';
 
 export interface Chip {
@@ -25,7 +25,15 @@ interface Props {
   onSend: () => void;
   onStop?: () => void;
   busy: boolean;
+  /** Typing isn't possible (not set up). */
   disabled: boolean;
+  /** Typing is possible, sending not yet (still loading). */
+  waiting?: boolean;
+  /** The last message is being edited. */
+  editing?: boolean;
+  onCancelEdit?: () => void;
+  /** Arrow up in an empty composer. */
+  onEditLast?: () => void;
   chips: Chip[];
   modes?: Option[];
   mode?: string;
@@ -48,6 +56,8 @@ interface Props {
 
 const MAX_HEIGHT = 220;
 
+const touchKeyboard = () => window.matchMedia?.('(hover: none) and (pointer: coarse)').matches ?? false;
+
 function Picker({
   icon,
   options,
@@ -69,10 +79,11 @@ function Picker({
   disabled?: boolean;
 }) {
   const styles = useStyles2(getStyles);
-  const current = options.find((o) => o.value === value) ?? options[0];
-  if (!current) {
+  if (!options.length) {
     return null;
   }
+  // Never show a choice that isn't the one in use.
+  const current = options.find((o) => o.value === value) ?? { value: '', label: '…' };
   const menu = (
     <Menu>
       {options.map((o) => {
@@ -135,11 +146,20 @@ export function Composer(props: Props) {
     }
   }, [props.autoFocus, props.focusRequest, disabled]);
 
-  const canSend = !busy && !disabled && value.trim().length > 0;
+  const canSend = !busy && !disabled && !props.waiting && value.trim().length > 0;
 
   return (
     <div className={styles.wrap}>
       <div className={cx(styles.box, disabled && styles.boxDisabled)} onClick={() => ref.current?.focus()}>
+        {props.editing && (
+          <div className={styles.editing}>
+            <Icon name="pen" size="sm" />
+            <span>Editing your last message</span>
+            <Button size="sm" variant="secondary" fill="text" onClick={props.onCancelEdit}>
+              Cancel
+            </Button>
+          </div>
+        )}
         {props.chips.length > 0 && (
           <div className={styles.chips}>
             {props.chips.map((c) => (
@@ -165,15 +185,29 @@ export function Composer(props: Props) {
           rows={1}
           className={styles.textarea}
           value={value}
+          aria-label="Message the assistant"
           placeholder={
-            disabled
-              ? 'The assistant is not available'
-              : (props.placeholder ?? 'Ask anything about your dashboards and data…')
+            disabled ? 'The assistant isn’t set up yet' : (props.placeholder ?? 'Ask about your dashboards and data…')
           }
           disabled={disabled}
           onChange={(e) => props.onChange(e.currentTarget.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (e.nativeEvent.isComposing) {
+              return;
+            }
+            if (e.key === 'Escape' && (props.editing || busy)) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (props.editing) {
+                props.onCancelEdit?.();
+              } else {
+                props.onStop?.();
+              }
+            } else if (e.key === 'ArrowUp' && !value && !busy && props.onEditLast) {
+              e.preventDefault();
+              props.onEditLast();
+            } else if (e.key === 'Enter' && !e.shiftKey && (e.ctrlKey || e.metaKey || !touchKeyboard())) {
+              // On a phone's keyboard Enter makes a new line; the button sends.
               e.preventDefault();
               if (canSend) {
                 props.onSend();
@@ -227,7 +261,7 @@ export function Composer(props: Props) {
               className={cx(styles.send, styles.stop)}
               onClick={props.onStop}
               aria-label="Stop"
-              title="Stop"
+              title="Stop (Esc)"
             >
               <Icon name="square-shape" size="sm" />
             </button>
@@ -271,6 +305,14 @@ const getStyles = (theme: GrafanaTheme2) => ({
       boxShadow: `0 0 0 1px ${theme.colors.primary.border}, ${theme.shadows.z1}`,
     },
   }),
+  editing: css({
+    display: 'flex',
+    alignItems: 'center',
+    gap: theme.spacing(0.75),
+    fontSize: theme.typography.bodySmall.fontSize,
+    color: theme.colors.text.secondary,
+    '& > span': { flex: 1 },
+  }),
   boxDisabled: css({ opacity: 0.6, cursor: 'not-allowed' }),
   chips: css({ display: 'flex', flexWrap: 'wrap', gap: theme.spacing(0.5) }),
   chip: css({
@@ -296,6 +338,8 @@ const getStyles = (theme: GrafanaTheme2) => ({
     color: theme.colors.text.primary,
     fontSize: theme.typography.body.fontSize,
     lineHeight: 1.5,
+    // Below 16px, iPhones zoom the page in when the field gets focus.
+    '@media (pointer: coarse)': { fontSize: 16 },
     padding: theme.spacing(0.25, 0.25),
     maxHeight: MAX_HEIGHT,
     '&::placeholder': { color: theme.colors.text.disabled },
@@ -329,6 +373,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     alignItems: 'center',
     gap: theme.spacing(0.5),
     height: 26,
+    '@media (pointer: coarse)': { height: 36 },
     maxWidth: 220,
     flexShrink: 1,
     // A picker can shrink down to its icons (the text gets an ellipsis, the full
@@ -360,6 +405,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     justifyContent: 'center',
     width: 30,
     height: 30,
+    '@media (pointer: coarse)': { width: 40, height: 40 },
     borderRadius: '50%',
     border: 'none',
     background: theme.colors.primary.main,

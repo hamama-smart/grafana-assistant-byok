@@ -49,3 +49,6 @@ ci/
 
 # Release builds
 release/
+
+# LLM app downloads of dev/compat-test.sh
+dev/.cache/

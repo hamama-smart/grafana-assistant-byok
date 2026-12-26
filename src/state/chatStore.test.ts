@@ -222,6 +222,92 @@ describe('ChatStore', () => {
     expect(store.getState().live).toBeNull();
   });
 
+  it('keeps earlier answers after a retry and switches between them', async () => {
+    const { env, seen } = fakeEnv();
+    await store.send('q', env);
+    await store.send('q', env, { retry: true });
+    const last = () => store.getState().current.exchanges.at(-1)!;
+    expect(last()).toMatchObject({ version: 1, steps: [{ text: 'answer 2' }] });
+    store.showVersion(0);
+    expect(last()).toMatchObject({ version: 0, steps: [{ text: 'answer 1' }] });
+    await store.send('next', env);
+    expect(seen.at(-1)!.map((m) => m.content)).toEqual(['q', 'answer 1', 'next']);
+  });
+
+  it('retries with the context of the first attempt, not of the page open now', async () => {
+    const { env, seen } = fakeEnv();
+    store.setPageContext(panel);
+    await store.send('q', env);
+    store.setPageContext({ kind: 'explore' });
+    await store.send('q', env, { retry: true });
+    expect(seen[1]).toEqual(seen[0]);
+  });
+
+  it('editing puts the last message in the composer and gives the draft back when cancelled', async () => {
+    await store.send('first', fakeEnv().env);
+    store.setInput('draft');
+    store.startEdit();
+    expect(store.getState()).toMatchObject({ input: 'first', editing: { id: store.getState().current.id } });
+    store.cancelEdit();
+    expect(store.getState()).toMatchObject({ input: 'draft', editing: null });
+  });
+
+  it('saves the question at once: a reload in the middle shows an interrupted answer', async () => {
+    const storage = new MemoryStorage() as unknown as Storage;
+    const tab = new ChatStore('alice', storage);
+    let answer = () => {};
+    const { env } = fakeEnv();
+    const deps = await env.makeDeps();
+    const complete = deps.complete;
+    deps.complete = async (...a) => {
+      await new Promise<void>((r) => (answer = r));
+      return complete(...a);
+    };
+    const sent = tab.send('long question', env);
+    await new Promise((r) => setTimeout(r, 0));
+    const other = new ChatStore('alice', storage);
+    const id = other.getState().current.id;
+    expect(other.getState().current.exchanges[0]).toMatchObject({ user: 'long question', pending: true });
+    expect(other.answeredElsewhere(id)).toBe(true);
+    expect(tab.answeredElsewhere(id)).toBe(false);
+    answer();
+    await sent;
+    expect(other.answeredElsewhere(id)).toBe(false);
+    expect(tab.getState().current.exchanges[0].pending).toBeUndefined();
+  });
+
+  it('two tabs in one conversation both keep their messages', async () => {
+    const storage = new MemoryStorage() as unknown as Storage;
+    const a = new ChatStore('alice', storage);
+    await a.send('start', fakeEnv().env);
+    const b = new ChatStore('alice', storage);
+    await a.send('from a', fakeEnv().env);
+    await b.send('from b', fakeEnv().env);
+    const saved = new ChatStore('alice', storage).getState().conversations;
+    expect(saved.map((c) => c.exchanges.at(-1)!.user).sort()).toEqual(['from a', 'from b']);
+  });
+
+  it('answers in the background while another conversation is open', async () => {
+    const { env } = fakeEnv();
+    const sent = store.send('one', env);
+    const { liveId } = store.getState();
+    store.newChat();
+    expect(store.remove(liveId!)).toBeUndefined();
+    await sent;
+    expect(store.getState().current.exchanges).toHaveLength(0);
+    expect(store.getState().conversations[0].exchanges[0].steps).toEqual([{ kind: 'text', text: 'answer 1' }]);
+  });
+
+  it('brings back a deleted conversation and renames', async () => {
+    await store.send('one', fakeEnv().env);
+    const { id } = store.getState().current;
+    const removed = store.remove(id)!;
+    expect(store.getState().conversations).toHaveLength(0);
+    store.restore(removed);
+    store.rename(id, '  New   name ');
+    expect(store.getState().conversations[0].title).toBe('New name');
+  });
+
   it('starts a new chat and selects or deletes saved ones', async () => {
     const { env } = fakeEnv();
     await store.send('one', env);

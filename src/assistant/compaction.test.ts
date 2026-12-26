@@ -4,7 +4,11 @@ import { compactionCut, modelHistory, transcript } from './compaction';
 const big = (n: number) => 'x'.repeat(n * 4);
 const convo: ChatMessage[] = [
   { role: 'user', content: 'one' },
-  { role: 'assistant', content: '', tool_calls: [{ id: 'a', type: 'function', function: { name: 'query_sql', arguments: '{"query":"select 1"}' } }] },
+  {
+    role: 'assistant',
+    content: '',
+    tool_calls: [{ id: 'a', type: 'function', function: { name: 'query_sql', arguments: '{"query":"select 1"}' } }],
+  },
   { role: 'tool', tool_call_id: 'a', content: big(3000) },
   { role: 'assistant', content: 'answer one' },
   { role: 'user', content: 'two ' + big(1000) },

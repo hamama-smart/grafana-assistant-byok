@@ -1,4 +1,5 @@
 import { capturePage } from '../../assistant/capture';
+import { CHART_TOOL, chartTool } from '../../assistant/chart';
 import { Rule, parseRules, rulesForPrompt } from '../../assistant/rules';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePageComponents, usePageContext, useQuestions } from '@grafana/assistant';
@@ -67,19 +68,32 @@ export interface ContextInfo {
   canCompact: boolean;
 }
 
-export type Health = { state: 'loading' } | { state: 'ok' } | { state: 'error'; message: string };
+export type Health =
+  | { state: 'loading' }
+  | { state: 'ok' }
+  /** `setup`: an admin has to configure the plugin first; otherwise trying again may help. */
+  | { state: 'error'; message: string; setup?: boolean };
 
-let datasourcesPromise: Promise<Array<{ uid: string; type: string }>> | null = null;
-function datasources(): Promise<Array<{ uid: string; type: string }>> {
-  if (!datasourcesPromise) {
-    datasourcesPromise = getBackendSrv()
-      .get('/api/datasources', undefined, undefined, { showErrorAlert: false })
-      .catch(() => []);
+type DatasourceInfo = { uid: string; type: string };
+const DATASOURCES_TTL_MS = 60000;
+let datasourcesCache: { at: number; list: Promise<DatasourceInfo[] | null> } | null = null;
+/**
+ * The data sources this user can see, or null when they can't be read (then no
+ * tool is left out because of them). Only good answers are kept, for a minute.
+ */
+function datasources(): Promise<DatasourceInfo[] | null> {
+  if (!datasourcesCache || Date.now() - datasourcesCache.at > DATASOURCES_TTL_MS) {
+    const list = getBackendSrv()
+      .get<DatasourceInfo[]>('/api/datasources', undefined, undefined, { showErrorAlert: false })
+      .catch(() => {
+        datasourcesCache = null;
+        // Without permission to list them, Grafana's own settings still name the usable ones.
+        const known = Object.values(config.datasources ?? {}).filter((d) => d.uid && d.type);
+        return known.length ? known.map((d) => ({ uid: d.uid, type: d.type })) : null;
+      });
+    datasourcesCache = { at: Date.now(), list };
   }
-  return datasourcesPromise;
-}
-async function datasourceTypes(): Promise<Set<string>> {
-  return new Set((await datasources()).map((d) => d.type));
+  return datasourcesCache.list;
 }
 
 let appsPromise: Promise<Set<string>> | null = null;
@@ -94,9 +108,12 @@ function installedApps(): Promise<Set<string>> {
   return appsPromise;
 }
 
+const CONFIG_TTL_MS = 5 * 60000;
 let configPromise: Promise<AssistantConfig> | null = null;
+let configAt = 0;
 function loadConfig(): Promise<AssistantConfig> {
-  if (!configPromise) {
+  if (!configPromise || Date.now() - configAt > CONFIG_TTL_MS) {
+    configAt = Date.now();
     configPromise = fetchConfig().catch((e) => {
       configPromise = null;
       throw e;
@@ -110,7 +127,7 @@ const titleCache = new Map<string, Promise<{ title?: string; panels: Map<string,
 /** Clears the per-tab caches (for tests, and after an admin changes settings). */
 export function resetAssistantCaches() {
   configPromise = null;
-  datasourcesPromise = null;
+  datasourcesCache = null;
   appsPromise = null;
   titleCache.clear();
 }
@@ -278,7 +295,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
   const user = config.bootData.user;
   const store: ChatStore = getChatStore(user.login);
   const state = useChatState(store);
-  const { client, enabled: mcpEnabled, error: mcpError } = useMcpClient();
+  const { client, enabled: mcpEnabled, error: mcpError, reconnect } = useMcpClient();
   const restricted = useRestrictedGrafanaApis() as { dashboardMutationAPI?: DashboardMutationAPI };
   const userStorage = usePluginUserStorage();
   const pageItems = usePageContext({ allowQuestions: false, allowComponents: true });
@@ -290,6 +307,13 @@ export function useAssistant(opts: { trackPage: boolean }) {
   const [userRules, setUserRules] = useState<Rule[]>([]);
   const prefsLoaded = useRef(false);
   const prefsRef = useRef<Prefs>({ contextSizes: {} });
+
+  const [reloads, setReloads] = useState(0);
+  /** Reads the configuration again (after an error, or when an admin changed it). */
+  const reload = useCallback(() => {
+    resetAssistantCaches();
+    setReloads((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -304,15 +328,10 @@ export function useAssistant(opts: { trackPage: boolean }) {
             ? { state: 'ok' }
             : {
                 state: 'error',
+                setup: true,
                 message: 'No model provider key is configured. An admin can set it on the plugin’s configuration page.',
               }
         );
-        if (!store.getState().model) {
-          store.setModel(c.defaultModel);
-        }
-        if (!store.getState().effort) {
-          store.setEffort(c.defaultEffort);
-        }
       })
       .catch(
         (e) =>
@@ -321,7 +340,22 @@ export function useAssistant(opts: { trackPage: boolean }) {
     return () => {
       cancelled = true;
     };
-  }, [store]);
+  }, [reloads]);
+
+  // The saved choice may be a model or effort the admin has removed since.
+  const { model: chosenModel, effort: chosenEffort } = state;
+  useEffect(() => {
+    if (!assistantConfig) {
+      return;
+    }
+    if (!assistantConfig.models.some((m) => m.id === chosenModel)) {
+      store.setModel(assistantConfig.defaultModel);
+      store.setContextSize(prefsRef.current.contextSizes?.[assistantConfig.defaultModel]);
+    }
+    if (!chosenEffort || !assistantConfig.efforts.includes(chosenEffort)) {
+      store.setEffort(assistantConfig.defaultEffort);
+    }
+  }, [assistantConfig, chosenModel, chosenEffort, store]);
 
   // Per-user rules and model/effort preferences (Grafana user storage).
   useEffect(() => {
@@ -424,21 +458,26 @@ export function useAssistant(opts: { trackPage: boolean }) {
     async (model: string | undefined) => {
       const modelInfo = assistantConfig?.models.find((m) => m.id === model);
       const dsList = await datasources();
+      const typeOf = (uid: string) => dsList?.find((d) => d.uid === uid)?.type;
       const clientTools: ClientTool[] = buildClientTools({
-        datasourceTypeOf: (uid) => dsList.find((d) => d.uid === uid)?.type,
+        datasourceTypeOf: typeOf,
         mutationApi,
         functions: extensions.functions,
         skills: extensions.skills,
         userStorage,
         capture: modelInfo?.vision ? capturePage : undefined,
+        extraTools: [chartTool(typeOf)],
       });
-      const rawMcpTools = client ? (await client.listTools()).tools : [];
+      // Without Grafana's tools the assistant still has its own.
+      const rawMcpTools = client ? await client.listTools().catch(() => []) : [];
       const allMcpTools = mcp.convertToolsToOpenAI(
-        rawMcpTools.filter(
+        (rawMcpTools as Parameters<typeof mcp.convertToolsToOpenAI>[0]).filter(
           (t) => isReadOnlyTool(t) && (t.name !== 'get_panel_image' || canRenderPanels(Boolean(modelInfo?.vision)))
         )
       );
-      const mcpTools = filterToolsByAvailability(allMcpTools, await datasourceTypes(), await installedApps());
+      const mcpTools = dsList
+        ? filterToolsByAvailability(allMcpTools, new Set(dsList.map((d) => d.type)), await installedApps())
+        : allMcpTools;
       const clientNames = new Set(clientTools.map((t) => t.definition.function.name));
       const tools = [
         ...clientTools.map((t) => t.definition),
@@ -544,8 +583,9 @@ export function useAssistant(opts: { trackPage: boolean }) {
           tokensBefore: messagesTokens(conversation.messages.slice(0, cut)),
         };
       },
-      makeDeps: async ({ model, effort, contextSize, mode, skill, context }): Promise<AgentDeps> => {
+      makeDeps: async ({ model, effort, contextSize, mode, skill, onNotice }): Promise<AgentDeps> => {
         const { clientTools, clientNames, tools, modelInfo } = await buildTools(model);
+        const offered = new Set(tools.map((t) => t.function.name));
         const size = effectiveContextSize(modelInfo, contextSize);
         const orgRulesText = rulesForPrompt(assistantConfig?.orgRules ?? []);
         const skillInfo = findSkill(extensions.skills, skill);
@@ -559,7 +599,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
           contributedModes: extensions.modes,
           skill: skillInfo,
           availableSkills: extensions.skills,
-          context: [...pageItems.map(formatItem), ...context],
+          context: pageItems.map(formatItem),
           // The mutation API exists on every page; a dashboard is open only on a dashboard page.
           canEditOpenDashboard: Boolean(mutationApi && clientNames.has('edit_dashboard') && onDashboardPath()),
           canSee: clientNames.has('look_at_dashboard'),
@@ -579,7 +619,8 @@ export function useAssistant(opts: { trackPage: boolean }) {
                 tools: opts?.noTools ? undefined : tools,
               },
               onUpdate,
-              signal
+              signal,
+              (r) => onNotice(r && `${r.message.split('. ')[0]}. Trying again in ${Math.ceil(r.delayMs / 1000)} s…`)
             );
             if (!turn.usage) {
               return turn;
@@ -595,7 +636,15 @@ export function useAssistant(opts: { trackPage: boolean }) {
               },
             };
           },
+          // Grafana's own tools only read; the browser tools act on the page, one after another.
+          canRunTogether: (name) => offered.has(name) && (!clientNames.has(name) || name === CHART_TOOL),
           callTool: async (name, args, signal) => {
+            if (!offered.has(name)) {
+              return {
+                text: `There is no tool "${name}" here. Use the tools you were given; anything that saves is done by the user in Grafana.`,
+                isError: true,
+              };
+            }
             const local = clientTools.find((t) => t.definition.function.name === name);
             if (local) {
               return local.run(args, signal);
@@ -603,7 +652,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
             if (!client) {
               return { text: 'Grafana tools are unavailable', isError: true };
             }
-            const result = (await client.callTool({ name, arguments: args }, undefined, { signal })) as {
+            const result = (await client.callTool(name, args, signal)) as {
               content?: McpContent[];
               isError?: boolean;
             };
@@ -625,8 +674,8 @@ export function useAssistant(opts: { trackPage: boolean }) {
   );
 
   const send = useCallback(
-    (text: string, retry = false) => {
-      void store.send(text, env, { retry });
+    (text: string, opts: { retry?: boolean; typed?: boolean } = {}) => {
+      void store.send(text, env, opts);
     },
     [store, env]
   );
@@ -681,6 +730,8 @@ export function useAssistant(opts: { trackPage: boolean }) {
     ready,
     mcpEnabled,
     mcpError,
+    reconnect,
+    reload,
     send,
     open,
     userName: user.name || user.login,
