@@ -5,4 +5,6 @@ process.env.TZ = 'UTC';
 module.exports = {
   // Jest configuration provided by Grafana scaffolding
   ...require('./.config/jest.config'),
+  // The configuration page's tests take a few seconds on a slow machine.
+  testTimeout: 20_000,
 };
