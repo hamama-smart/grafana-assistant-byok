@@ -1,16 +1,26 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { Observable } from 'rxjs';
 import { resetChatStore } from '../../state/chatStore';
 import { testIds } from '../testIds';
 import { ChatView } from './ChatView';
-import { resetAssistantCaches } from './useAssistant';
+import { resetAssistantCaches, useAssistant } from './useAssistant';
 
 const fetchConfig = jest.fn();
 const fetchModels = jest.fn();
 const streamCompletion = jest.fn();
 const listTools = jest.fn();
 const callTool = jest.fn();
+// The real hooks return the same object until something changes, so these do too.
+const mockFunctions = { functions: [], isLoading: false };
+const mockPageContext: unknown[] = [];
+const mockMcp = {
+  enabled: true,
+  client: {
+    listTools: (...args: unknown[]) => (listTools as (...a: unknown[]) => unknown)(...args),
+    callTool: (...args: unknown[]) => (callTool as (...a: unknown[]) => unknown)(...args),
+  },
+};
 const userStorage = { getItem: jest.fn(async () => null), setItem: jest.fn(async () => {}) };
 
 jest.mock('../../assistant/backendClient', () => ({
@@ -20,7 +30,7 @@ jest.mock('../../assistant/backendClient', () => ({
 }));
 
 jest.mock('../../assistant/mcpClient', () => ({
-  useMcpClient: () => ({ enabled: true, client: { listTools, callTool } }),
+  useMcpClient: () => mockMcp,
 }));
 
 jest.mock('@grafana/llm', () => ({
@@ -31,7 +41,7 @@ jest.mock('@grafana/llm', () => ({
 }));
 
 jest.mock('@grafana/assistant', () => ({
-  usePageContext: () => [],
+  usePageContext: () => mockPageContext,
   useQuestions: () => [{ prompt: 'Why is this panel empty?', title: 'Why is this panel empty?' }],
   usePageComponents: () => ({}),
 }));
@@ -47,7 +57,8 @@ jest.mock('@grafana/runtime', () => ({
   getAppEvents: () => ({ publish: jest.fn() }),
   getBackendSrv: () => ({ get: jest.fn().mockResolvedValue([{ type: 'grafana-postgresql-datasource' }]) }),
   usePluginUserStorage: () => userStorage,
-  usePluginFunctions: () => ({ functions: [], isLoading: false }),
+  // The same list every time, as in Grafana: a new one would build the tools again on every render.
+  usePluginFunctions: () => mockFunctions,
   locationService: {
     push: jest.fn(),
     getLocation: () => ({ pathname: '/d/u1', search: '' }),
@@ -130,6 +141,60 @@ describe('ChatView', () => {
     expect(sent.tools.map((t: { function: { name: string } }) => t.function.name)).toContain('look_at_dashboard');
     view.unmount();
     saved(null);
+  });
+
+  describe('after the saved rules and choices could not be read', () => {
+    /** Grafana's storage: a failed read looks like an empty one. */
+    const storage = (data: Record<string, string>, failing = { reads: 2 }) => {
+      userStorage.getItem.mockImplementation((async (k: string) =>
+        failing.reads-- > 0 ? null : (data[k] ?? null)) as never);
+      userStorage.setItem.mockImplementation((async (k: string, v: string) => {
+        data[k] = v;
+      }) as never);
+      return data;
+    };
+    afterEach(() => {
+      userStorage.getItem.mockImplementation(async () => null);
+      userStorage.setItem.mockImplementation(async () => {});
+    });
+    const hook = async () => {
+      const { result } = renderHook(() => useAssistant({ trackPage: false }));
+      await waitFor(() => expect(result.current.ready).toBe(true));
+      return result;
+    };
+    const rule = (id: string) => ({ id, text: `Rule ${id}`, enabled: true });
+
+    it('keeps the saved rules when one is added', async () => {
+      const data = storage({ rules: JSON.stringify([rule('1'), rule('2')]) });
+      const result = await hook();
+      expect(result.current.userRules).toEqual([]);
+      await act(async () => {
+        await result.current.saveUserRules([rule('new')]);
+      });
+      expect(JSON.parse(data.rules)).toEqual([rule('1'), rule('2'), rule('new')]);
+      expect(result.current.userRules).toHaveLength(3);
+      // Now they were seen, so they can be deleted.
+      await act(async () => {
+        await result.current.saveUserRules([rule('2')]);
+      });
+      expect(JSON.parse(data.rules)).toEqual([rule('2')]);
+    });
+
+    it('keeps the saved choices when another one is made', async () => {
+      const data = storage({ preferences: JSON.stringify({ model: 'm2', contextSizes: { m2: 9000 } }) });
+      const result = await hook();
+      act(() => result.current.setEffort('high'));
+      await waitFor(() =>
+        expect(JSON.parse(data.preferences)).toEqual({ model: 'm2', effort: 'high', contextSizes: { m2: 9000 } })
+      );
+    });
+
+    it('says so when Grafana did not save the rules', async () => {
+      storage({ rules: '[]' });
+      userStorage.setItem.mockImplementation(async () => {});
+      const result = await hook();
+      await expect(result.current.saveUserRules([rule('new')])).rejects.toThrow("didn't save");
+    });
   });
 
   it('waits for the preferences before it sends a question by itself', async () => {

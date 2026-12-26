@@ -7,8 +7,8 @@ import { errorText } from '../errorText';
 
 interface Props {
   rules: Rule[];
-  /** Saves the rules; rejects with an error to show. */
-  onSave?: (rules: Rule[]) => Promise<void>;
+  /** Saves the rules; rejects with an error to show. Returns all of them if there are more than the user edited. */
+  onSave?: (rules: Rule[]) => Promise<Rule[] | void>;
   /** Read-only list (e.g. org rules for non-admins). */
   readOnly?: boolean;
   placeholder?: string;
@@ -75,8 +75,7 @@ export function RulesEditor({
     setState({ saving: true });
     try {
       const clean = cleanRules(draft);
-      await onSave(clean);
-      setDraft(clean);
+      setDraft((await onSave(clean)) ?? clean);
       setState({ saved: true });
       setTimeout(() => setState((s) => (s.saved ? {} : s)), 2000);
     } catch (e) {

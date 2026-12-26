@@ -220,6 +220,25 @@ interface Prefs {
   contextSizes?: Record<string, number>;
 }
 
+function parsePrefs(saved: string | null | undefined): Prefs {
+  try {
+    const prefs = JSON.parse(saved || '{}');
+    return prefs && typeof prefs === 'object' ? prefs : {};
+  } catch {
+    // Broken preferences: start with the defaults.
+    return {};
+  }
+}
+
+const mergePrefs = (old: Prefs, changes: Prefs): Prefs => ({
+  ...old,
+  ...changes,
+  contextSizes: { ...old.contextSizes, ...changes.contextSizes },
+});
+
+/** The rules in `now` that weren't in `before`. */
+const addedSince = (before: Rule[], now: Rule[]) => now.filter((r) => !before.some((b) => b.id === r.id));
+
 /** The context size to use: the user's choice or the model's default, within its window. */
 export function effectiveContextSize(model: ModelOption | undefined, chosen: number | undefined): number {
   const length = model?.contextLength ?? 65536;
@@ -366,6 +385,10 @@ export function useAssistant(opts: { trackPage: boolean }) {
   const [userRules, setUserRules] = useState<Rule[]>([]);
   const [prefsReady, setPrefsReady] = useState(false);
   const prefsRef = useRef<Prefs>({ contextSizes: {} });
+  /** What was read from the storage: nothing after a failed read, which Grafana doesn't report. */
+  const readRules = useRef<Rule[]>([]);
+  /** What the user chose since. */
+  const chosenPrefs = useRef<Prefs>({});
 
   const [reloads, setReloads] = useState(0);
   /** Reads the configuration again (after an error, or when an admin changed it). */
@@ -430,21 +453,19 @@ export function useAssistant(opts: { trackPage: boolean }) {
       if (cancelled) {
         return;
       }
-      setUserRules(parseRules((rules.status === 'fulfilled' && rules.value) || ''));
-      try {
-        const prefs = JSON.parse((saved.status === 'fulfilled' && saved.value) || '{}') as Prefs;
-        prefsRef.current = { ...prefs, contextSizes: prefs.contextSizes ?? {} };
-        if (prefs.model) {
-          store.setModel(prefs.model);
-        }
-        if (prefs.effort) {
-          store.setEffort(prefs.effort);
-        }
-        const model = store.getState().model;
-        store.setContextSize(model ? prefs.contextSizes?.[model] : undefined);
-      } catch {
-        // Broken preferences: start with the defaults.
+      readRules.current = parseRules((rules.status === 'fulfilled' && rules.value) || '');
+      setUserRules(readRules.current);
+      // What the user chose while this was being read stays.
+      const prefs = mergePrefs(parsePrefs(saved.status === 'fulfilled' ? saved.value : null), chosenPrefs.current);
+      prefsRef.current = prefs;
+      if (prefs.model) {
+        store.setModel(prefs.model);
       }
+      if (prefs.effort) {
+        store.setEffort(prefs.effort);
+      }
+      const model = store.getState().model;
+      store.setContextSize(model ? prefs.contextSizes?.[model] : undefined);
       setPrefsReady(true);
     });
     return () => {
@@ -455,16 +476,32 @@ export function useAssistant(opts: { trackPage: boolean }) {
 
   const saveUserRules = useCallback(
     async (rules: Rule[]) => {
-      await userStorage.setItem(RULES_KEY, JSON.stringify(rules));
-      setUserRules(rules);
+      // Rules the user has never seen, because reading them failed before, must not be lost.
+      const unseen = addedSince(readRules.current, parseRules((await userStorage.getItem(RULES_KEY)) ?? ''));
+      const all = [...unseen.filter((r) => !rules.some((x) => x.id === r.id)), ...rules];
+      const value = JSON.stringify(all);
+      await userStorage.setItem(RULES_KEY, value);
+      if ((await userStorage.getItem(RULES_KEY)) !== value) {
+        throw new Error("Grafana didn't save your rules. Try again.");
+      }
+      readRules.current = all;
+      setUserRules(all);
+      return all;
     },
     [userStorage]
   );
 
   const savePrefs = useCallback(
     (patch: Partial<Prefs>) => {
-      prefsRef.current = { ...prefsRef.current, ...patch };
-      void userStorage.setItem(PREFS_KEY, JSON.stringify(prefsRef.current));
+      prefsRef.current = mergePrefs(prefsRef.current, patch);
+      chosenPrefs.current = mergePrefs(chosenPrefs.current, patch);
+      // Merged with what is saved: reading it may have failed before.
+      void userStorage
+        .getItem(PREFS_KEY)
+        .then((saved) =>
+          userStorage.setItem(PREFS_KEY, JSON.stringify(mergePrefs(parsePrefs(saved), chosenPrefs.current)))
+        )
+        .catch(() => {});
     },
     [userStorage]
   );
@@ -488,7 +525,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
       store.setContextSize(size);
       const model = store.getState().model;
       if (model) {
-        savePrefs({ contextSizes: { ...(prefsRef.current.contextSizes ?? {}), [model]: size } });
+        savePrefs({ contextSizes: { [model]: size } });
       }
     },
     [store, savePrefs]
@@ -670,12 +707,13 @@ export function useAssistant(opts: { trackPage: boolean }) {
           canSee: clientNames.has('look_at_dashboard'),
         });
         // Fixed part of every request; the conversation gets what's left.
-        const fixed =
-          estimateTokens(prompt) + estimateTokens(tools) + estimateTokens(orgRulesText) + outputReserve(size);
+        // Estimated for each request, because every answer corrects the estimates.
+        const fixedTokens = () => estimateTokens(prompt) + estimateTokens(tools) + estimateTokens(orgRulesText);
         return {
           complete: async (messages, onUpdate, signal, opts) => {
-            const fit = fitMessages(messages, Math.max(1000, size - fixed));
-            const estimated = fixed - outputReserve(size) + messagesTokens(fit.messages);
+            const fixed = fixedTokens();
+            const fit = fitMessages(messages, Math.max(1000, size - fixed - outputReserve(size)));
+            const estimated = fixed + messagesTokens(fit.messages);
             const turn = await streamCompletion(
               {
                 model,

@@ -11,7 +11,7 @@ import { UsageSummary } from '../usage/OwnUsage';
 
 interface Props {
   userRules: Rule[];
-  onSaveUserRules: (rules: Rule[]) => Promise<void>;
+  onSaveUserRules: (rules: Rule[]) => Promise<Rule[] | void>;
   orgRules: Rule[];
   isAdmin: boolean;
   /** Called after an admin saved org rules (so config is reloaded). */

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.1
+
+- **Personal rules and choices can't be lost any more.** When Grafana failed to return them as the chat opened, the next rule or model you saved replaced all the earlier ones. Now they are read again and merged. If Grafana doesn't save your rules, the chat says so.
+- A model or effort picked while your preferences were still loading isn't switched back.
+- The context meter's estimates stay accurate during long answers with many steps.
+
 ## 1.5.0
 
 - **Monthly usage limits.** Admins set a default limit in US dollars for every user, and other limits for single users. The configuration page shows what each user used this month; users see their own usage, a notice from 80%, and a clear message at the limit. Counts survive restarts.
