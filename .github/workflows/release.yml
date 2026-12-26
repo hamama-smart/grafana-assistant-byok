@@ -37,7 +37,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/grafana-assistant-app-${version}.zip"
           {
-            echo "Install (Grafana 12+):"
+            echo "Install (Grafana 13.2+):"
             echo
             echo '```'
             echo "GF_PLUGINS_PREINSTALL_SYNC=grafana-assistant-app@${version}@${url}"
