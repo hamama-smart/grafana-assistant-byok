@@ -9,7 +9,7 @@ import { MAX_TOOL_RESULT_CHARS, type ToolResult, truncate } from './agent';
 import type { Capture, CaptureOptions } from './capture';
 import type { SkillInfo } from './prompt';
 import { checkDropsParts, editSpec, fillWholeDashboard, lostChanges, same } from './dashboardEdit';
-import { DatasourceTypeOf, classicToV2, flatPanels, v2ToClassic } from './dashboardJson';
+import { DatasourceTypeOf, assignIds, classicToV2, flatPanels, v2ToClassic } from './dashboardJson';
 import { dashboardOutline, readPanels, readPart } from './dashboardRead';
 
 export interface ToolDefinition {
@@ -138,6 +138,10 @@ const pause = (ms: number, signal: AbortSignal) =>
       clearTimeout(t);
       reject(new DOMException('Aborted', 'AbortError'));
     };
+    if (signal.aborted) {
+      // An abort that already happened sends no event.
+      return reject(new DOMException('Aborted', 'AbortError'));
+    }
     const t = setTimeout(() => {
       signal.removeEventListener('abort', stop);
       resolve();
@@ -169,6 +173,28 @@ export async function navigate(
     await pause(200, signal);
   }
   return there();
+}
+
+/**
+ * Opens an edit form. Going from one contact point (or silence) straight to
+ * another, Grafana keeps showing the first one's values, so this goes through
+ * their list.
+ */
+async function navigateToForm(path: string, listPath: string, signal: AbortSignal): Promise<boolean> {
+  const editing = (p: string) => p.match(/^(.*\/)[^/]+\/edit$/)?.[1];
+  const here = locationService.getLocation().pathname;
+  const target = path.split('?')[0];
+  if (here !== target && editing(here) && editing(here) === editing(target)) {
+    if (!(await navigate(listPath, signal, { redirects: true }))) {
+      return false;
+    }
+    // The path changes before the page does; the form must really go.
+    const end = Date.now() + 5000;
+    while (findForm((v) => isContactPointForm(v) || isSilenceForm(v)) && Date.now() < end) {
+      await pause(100, signal);
+    }
+  }
+  return navigate(path, signal);
 }
 
 export const BLOCKED =
@@ -877,7 +903,35 @@ async function readSpec(api: DashboardMutationAPI): Promise<Args> {
   return cur.data.spec;
 }
 
-async function applySpec(api: DashboardMutationAPI, spec: Args, notes: string[]): Promise<ToolResult> {
+/** What GET_PANEL_ERRORS found, for the model. Panels are named by the id in the classic JSON. */
+export function panelReport(data: Args, spec: Args): string[] {
+  const names = (list: unknown, describe: (p: Args) => string = () => '') => {
+    const all = Array.isArray(list) ? list : [];
+    const text = all.slice(0, 20).map((p: Args) => {
+      const panel = spec.elements?.[p.element]?.spec;
+      return `${panel?.id ?? p.element} "${p.title ?? panel?.title ?? ''}"${describe(p)}`;
+    });
+    return text.length ? text.join('; ') + (all.length > 20 ? `; and ${all.length - 20} more` : '') : '';
+  };
+  const errors = names(data.errors, (p) => {
+    const messages = (Array.isArray(p.errors) ? p.errors : []).map((e: Args) => String(e?.message ?? '')).join(', ');
+    return `: ${messages.slice(0, 500) || 'unknown error'}`;
+  });
+  const empty = names(data.noDataPanels);
+  const unchecked = names(data.uncheckedPanels);
+  return [
+    errors ? `Panel errors (fix them with edit_dashboard): ${errors}.` : 'No panel errors reported.',
+    ...(empty ? [`Panels without data in this time range: ${empty}.`] : []),
+    ...(unchecked ? [`Not checked, because they haven't finished loading: ${unchecked}.`] : []),
+  ];
+}
+
+async function applySpec(
+  api: DashboardMutationAPI,
+  spec: Args,
+  notes: string[],
+  signal: AbortSignal
+): Promise<ToolResult> {
   let applied: { success?: boolean; error?: string };
   try {
     // Grafana's check also removes what it doesn't know, so it is only used when it loses nothing.
@@ -893,23 +947,26 @@ async function applySpec(api: DashboardMutationAPI, spec: Args, notes: string[])
         : `The dashboard was not applied: ${error}. Fix the JSON and try again.`
     );
   }
+  const uid = dashboardUid(locationService.getLocation().pathname);
+  const panelCount = Object.keys(spec.elements).length;
   const lines = [
-    `Applied "${spec.title}" (${Object.keys(spec.elements).length} panels, time ${spec.timeSettings.from} to ${spec.timeSettings.to}). ${UNSAVED}`,
+    `Applied "${spec.title}" (${uid ? `uid ${uid}` : 'a new dashboard'}, ${panelCount} panels, time ${spec.timeSettings.from} to ${spec.timeSettings.to}). ${UNSAVED}`,
     ...notes,
   ];
   if (liveCommands(api).includes('GET_PANEL_ERRORS')) {
-    await new Promise((r) => setTimeout(r, 2500));
-    try {
-      const errs = await run(api, 'GET_PANEL_ERRORS');
-      const text = JSON.stringify(errs.data ?? {});
-      if (errs.success && text && !/^(\{\}|\[\]|\{"errors":\[\]\}|\{"panels":\[\]\})$/.test(text)) {
-        lines.push(`Panel errors (fix them with edit_dashboard): ${text.slice(0, 3000)}`);
-      } else {
-        lines.push('No panel errors reported.');
-      }
-    } catch {
-      // ignore
+    // Time for the queries to run. The change is made, so stopping only ends the wait.
+    await pause(2500, signal).catch(() => {});
+    if (!signal.aborted) {
+      const errs = await run(api, 'GET_PANEL_ERRORS').catch(() => null);
+      lines.push(...(errs?.success ? panelReport(errs.data ?? {}, spec) : []));
     }
+  }
+  // Another dashboard may have taken over the page while this one was applied.
+  const live = panelCount ? await readSpec(api).catch(() => null) : null;
+  if (live && Object.keys(live.elements ?? {}).length === 0) {
+    return fail(
+      'The change was sent, but the open dashboard has no panels: Grafana was probably still opening it. Check with get_current, then try again.'
+    );
   }
   return ok(lines.join('\n'));
 }
@@ -918,23 +975,31 @@ const ignoredNote = (paths: string[]) =>
   `No effect (Grafana dashboards have no such fields there): ${paths.slice(0, 10).join(', ')}${paths.length > 10 ? ` and ${paths.length - 10} more` : ''}. Don't report these as done.`;
 
 /** Builds a new dashboard from classic JSON. */
-async function createFrom(api: DashboardMutationAPI, typeOf: DatasourceTypeOf, sent: Args): Promise<ToolResult> {
+async function createFrom(
+  api: DashboardMutationAPI,
+  typeOf: DatasourceTypeOf,
+  sent: Args,
+  signal: AbortSignal
+): Promise<ToolResult> {
   let built: ReturnType<typeof classicToV2>;
   const dash: Args = JSON.parse(JSON.stringify(sent));
   try {
+    // Here, so what was sent and what came out can be compared by id.
+    assignIds(flatPanels(dash));
     neutralThresholds(dash, new Set());
     built = classicToV2(dash, typeOf);
   } catch (e) {
     return fail(`The dashboard was not created: ${e instanceof Error ? e.message : String(e)}.`);
   }
   const ignored = lostChanges({}, dash, v2ToClassic(built.spec));
-  return applySpec(api, built.spec, [...built.warnings, ...(ignored.length ? [ignoredNote(ignored)] : [])]);
+  return applySpec(api, built.spec, [...built.warnings, ...(ignored.length ? [ignoredNote(ignored)] : [])], signal);
 }
 
 /** Applies an edit to the open dashboard; everything the edit doesn't mention stays as it is. */
 async function editFrom(
   api: DashboardMutationAPI,
   typeOf: DatasourceTypeOf,
+  signal: AbortSignal,
   edit: (dash: Args) => Args
 ): Promise<ToolResult> {
   let result: ReturnType<typeof editSpec>;
@@ -948,11 +1013,12 @@ async function editFrom(
   }
   const { spec, changed, notes, ignored } = result;
   if (!changed) {
-    return ignored.length
-      ? fail(`Nothing was changed. ${ignoredNote(ignored)}`)
+    const why = [...notes, ...(ignored.length ? [ignoredNote(ignored)] : [])];
+    return why.length
+      ? fail(`Nothing was changed. ${why.join(' ')}`)
       : ok('Nothing to change: the dashboard already is as requested.');
   }
-  return applySpec(api, spec, [...notes, ...(ignored.length ? [ignoredNote(ignored)] : [])]);
+  return applySpec(api, spec, [...notes, ...(ignored.length ? [ignoredNote(ignored)] : [])], signal);
 }
 
 /** Whether a spec has the panels of a saved dashboard's classic JSON. */
@@ -964,7 +1030,11 @@ function samePanels(spec: Args, saved: Args): boolean {
   return same(ids(v2ToClassic(spec)), ids(saved));
 }
 
-/** Waits until the dashboard the mutation API edits passes `test` (the old one can linger briefly after navigating). */
+/**
+ * Waits until the dashboard the mutation API edits passes `test` (the old one
+ * can linger briefly after navigating). The uid is empty for a new dashboard,
+ * and undefined when Grafana doesn't say.
+ */
 async function waitForScene(
   api: DashboardMutationAPI,
   signal: AbortSignal,
@@ -978,7 +1048,7 @@ async function waitForScene(
       const uid = liveCommands(api).includes('GET_DASHBOARD_INFO')
         ? (await run(api, 'GET_DASHBOARD_INFO')).data?.uid
         : undefined;
-      if (spec && test(spec, uid || undefined)) {
+      if (spec && test(spec, uid)) {
         return true;
       }
     } catch {
@@ -1055,16 +1125,34 @@ function dashboardTools(api: DashboardMutationAPI, typeOf: DatasourceTypeOf): Cl
           typeof args.folder_uid === 'string' && args.folder_uid
             ? `?folderUid=${encodeURIComponent(args.folder_uid)}`
             : '';
+        const here = locationService.getLocation();
+        if (here.pathname === '/dashboard/new') {
+          const open = await readSpec(api).catch(() => undefined);
+          if (Object.keys(open?.elements ?? {}).length) {
+            return fail(
+              `Nothing was created: a new dashboard that isn't saved yet, "${open!.title}", is already open. Tell the user to save or discard it first, or change it with edit_dashboard.`
+            );
+          }
+          // Grafana reloads a new dashboard for another folder without a sign of it; from another page it's clear.
+          const folderOf = (search: string) => new URLSearchParams(search).get('folderUid') ?? '';
+          if (folderOf(here.search ?? '') !== folderOf(folder) && !(await navigate('/dashboards', signal))) {
+            return fail(BLOCKED);
+          }
+        }
         if (!(await navigate(`/dashboard/new${folder}`, signal))) {
           return fail(BLOCKED);
         }
         const cmds = await waitForDashboard(api, signal);
-        // The new dashboard is empty; make sure it (not the previous one) is the one being edited.
-        const ready = await waitForScene(api, signal, (spec) => Object.keys(spec.elements ?? {}).length === 0);
+        // The new dashboard is empty and has no uid yet; the previous one may be empty too.
+        const ready = await waitForScene(
+          api,
+          signal,
+          (spec, uid) => !uid && Object.keys(spec.elements ?? {}).length === 0
+        );
         if (!cmds.includes('APPLY_SPEC') || !ready) {
           return fail('The new dashboard did not open for editing.');
         }
-        return createFrom(api, typeOf, args.dashboard);
+        return createFrom(api, typeOf, args.dashboard, signal);
       }
     ),
     tool(
@@ -1102,10 +1190,17 @@ function dashboardTools(api: DashboardMutationAPI, typeOf: DatasourceTypeOf): Cl
           if (dashboard._outline) {
             return fail('That is only an outline of the dashboard. Send operations instead of the whole JSON.');
           }
-          return editFrom(api, typeOf, (current) => fillWholeDashboard(current, dashboard));
+          const open = dashboardUid(locationService.getLocation().pathname);
+          if (!args.uid && typeof dashboard.uid === 'string' && dashboard.uid && dashboard.uid !== open) {
+            return fail(
+              `Nothing was changed: this JSON is of dashboard "${dashboard.uid}", but ${open ? `"${open}"` : 'a new dashboard'} is open. ` +
+                `Pass uid "${dashboard.uid}" to change that one, or ${open ? `uid "${open}"` : 'the JSON without its uid'} to replace what is open.`
+            );
+          }
+          return editFrom(api, typeOf, signal, (current) => fillWholeDashboard(current, dashboard));
         }
         if (Array.isArray(operations)) {
-          return editFrom(api, typeOf, (current) => applyPatch(current, operations));
+          return editFrom(api, typeOf, signal, (current) => applyPatch(current, operations));
         }
         return fail('Pass operations (JSON Patch) or dashboard (whole classic JSON).');
       }
@@ -1255,13 +1350,41 @@ function alertRuleTools(): ClientTool[] {
 
 const isContactPointForm = (v: Args) => 'items' in v && 'name' in v && Array.isArray(v.items);
 
+const isPlainObject = (v: unknown): v is Args => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** The values in nested settings by their path, as Grafana names secrets: {tlsConfig: {clientKey}} -> "tlsConfig.clientKey". */
+function byPath(settings: Args, path = ''): Array<[string, unknown]> {
+  return Object.entries(settings).flatMap(([k, v]) =>
+    isPlainObject(v) ? byPath(v, `${path}${k}.`) : [[`${path}${k}`, v] as [string, unknown]]
+  );
+}
+
+/**
+ * Settings and secrets go into an integration together: the form keeps a new
+ * secret with the settings. `secureFields` says which secrets are already
+ * saved; Grafana keeps the saved one unless its mark is cleared, as the form's
+ * Reset button does.
+ */
+function setIntegration(item: Args, settings: unknown, secrets: unknown) {
+  Object.assign(item.settings, isPlainObject(settings) ? settings : {});
+  const given = byPath(isPlainObject(secrets) ? secrets : {});
+  for (const [path, value] of given) {
+    const keys = path.split('.');
+    if (keys.some((k) => FORBIDDEN_KEYS.has(k))) {
+      throw new Error(`Invalid setting "${path}"`);
+    }
+    const last = keys.pop()!;
+    const parent = keys.reduce<Args>((at, k) => (at[k] = isPlainObject(at[k]) ? { ...at[k] } : {}), item.settings);
+    parent[last] = value;
+  }
+  const saved = item.secureFields;
+  const replaced = [...given, ...byPath(isPlainObject(settings) ? settings : {}).filter(([path]) => saved[path])];
+  item.secureFields = { ...saved, ...Object.fromEntries(replaced.map(([path]) => [path, ''])) };
+}
+
 /** Merges integration changes into the form's items: with index -> update, without -> append, remove: true -> delete. */
 export function mergeIntegrations(items: Args[], changes: Args[]): Args[] {
-  const out: Args[] = items.map((i) => ({
-    ...i,
-    settings: { ...(i.settings ?? {}) },
-    secureSettings: { ...(i.secureSettings ?? {}) },
-  }));
+  const out: Args[] = items.map((i) => ({ ...i, settings: { ...i.settings }, secureFields: { ...i.secureFields } }));
   const removed = new Set<number>();
   changes.forEach((c, n) => {
     const index = c.index === undefined || c.index === null || c.index === '' ? undefined : Number(c.index);
@@ -1280,21 +1403,54 @@ export function mergeIntegrations(items: Args[], changes: Args[]): Args[] {
         removed.add(index);
         return;
       }
+      if (c.type && c.type !== out[index].type) {
+        // Another type starts empty, as in the form.
+        Object.assign(out[index], { settings: {}, secureFields: {}, version: undefined });
+      }
       Object.assign(out[index], patch);
-      Object.assign(out[index].settings, c.settings ?? {});
-      Object.assign(out[index].secureSettings, c.secure_settings ?? {});
+      setIntegration(out[index], c.settings, c.secure_settings);
     } else {
-      out.push({
+      const added: Args = {
         __id: `assistant-${Date.now()}-${n}`,
         type: c.type ?? 'email',
-        settings: c.settings ?? {},
-        secureSettings: c.secure_settings ?? {},
+        settings: {},
         secureFields: {},
         disableResolveMessage: Boolean(c.disable_resolve_message),
-      });
+      };
+      setIntegration(added, c.settings, c.secure_settings);
+      out.push(added);
     }
   });
   return out.filter((_, i) => !removed.has(i));
+}
+
+const SECRET_NAME = /pass(word|phrase)|secret|token|credentials|(api|private|access|integration|service|client)_?key/i;
+
+/** Services where knowing the address is enough to post messages. */
+const SECRET_URL = new Set(['slack', 'discord', 'googlechat', 'teams', 'dingding', 'victorops', 'wecom']);
+
+/** An integration's settings without the secrets typed into the form, and the names of all secrets it has. */
+export function splitSecrets(item: Args): { settings: Args; secrets: string[] } {
+  const marked: Args = item.secureFields ?? {};
+  const secrets = new Set(Object.keys(marked).filter((k) => marked[k]));
+  const visible = (settings: Args, path = ''): Args =>
+    Object.fromEntries(
+      Object.entries(settings).flatMap(([k, v]) => {
+        const at = `${path}${k}`;
+        if (isPlainObject(v)) {
+          return [[k, visible(v, `${at}.`)]];
+        }
+        const secret = at === 'url' ? SECRET_URL.has(item.type) : SECRET_NAME.test(k) && !/url$/i.test(k);
+        if (at in marked || secret) {
+          if (v) {
+            secrets.add(at);
+          }
+          return [];
+        }
+        return [[k, v]];
+      })
+    );
+  return { settings: visible(item.settings ?? {}), secrets: [...secrets] };
 }
 
 const INTEGRATIONS_ARG = {
@@ -1318,7 +1474,7 @@ function contactPointTools(): ClientTool[] {
         if ('error' in receiver) {
           return fail(receiver.error);
         }
-        if (!(await navigate(editPath(receiver.id), signal))) {
+        if (!(await navigateToForm(editPath(receiver.id), '/alerting/notifications', signal))) {
           return fail(BLOCKED);
         }
         return ok(`Opened contact point "${args.name}".`);
@@ -1382,7 +1538,7 @@ function contactPointTools(): ClientTool[] {
         if (refused) {
           return fail(refused);
         }
-        if (!(await navigate(editPath(receiver.id), signal))) {
+        if (!(await navigateToForm(editPath(receiver.id), '/alerting/notifications', signal))) {
           return fail(BLOCKED);
         }
         const form = await waitForForm((v) => isContactPointForm(v) && v.name === args.name, signal);
@@ -1434,7 +1590,8 @@ export function silenceChanges(args: Args): Args {
     changes.matchers = args.matchers.map((m: Args) => ({
       name: String(m.name ?? ''),
       value: String(m.value ?? ''),
-      operator: m.operator ?? (m.isRegex ? '=~' : '='),
+      // Matchers read from Grafana say it with two flags instead.
+      operator: m.operator || (m.isEqual === false ? '!' : '=') + (m.isRegex ? '~' : m.isEqual === false ? '=' : ''),
     }));
   }
   if (typeof args.comment === 'string') {
@@ -1481,7 +1638,7 @@ function silenceTools(): ClientTool[] {
     } catch (e) {
       return fail(`${e instanceof Error ? e.message : String(e)}.`);
     }
-    if (!(await navigate(path, signal))) {
+    if (!(await navigateToForm(path, '/alerting/silences', signal))) {
       return fail(BLOCKED);
     }
     const form = await waitForForm((v) => isSilenceForm(v) && (v.id ?? '') === id, signal);
@@ -1659,13 +1816,16 @@ export async function currentView(api: DashboardMutationAPI | undefined, whole =
       page,
       form: {
         name: v.name,
-        integrations: (v.items ?? []).map((i: Args, index: number) => ({
-          index,
-          type: i.type,
-          settings: i.settings,
-          secrets_set: Object.keys(i.secureFields ?? {}).filter((k) => i.secureFields[k]),
-          disable_resolve_message: i.disableResolveMessage,
-        })),
+        integrations: (v.items ?? []).map((i: Args, index: number) => {
+          const { settings, secrets } = splitSecrets(i);
+          return {
+            index,
+            type: i.type,
+            settings,
+            secrets_set: secrets,
+            disable_resolve_message: i.disableResolveMessage,
+          };
+        }),
       },
     };
   }

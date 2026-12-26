@@ -13,6 +13,8 @@ import {
   onDashboardPath,
   silenceChanges,
   durationText,
+  panelReport,
+  splitSecrets,
   holds,
   navigate,
   ruleFormChanges,
@@ -171,13 +173,15 @@ describe('client tools', () => {
 
   it('lists the live commands (without planning ones), refuses plan previews, and waits for new dashboards', async () => {
     let mounted = false;
+    let live: unknown = { elements: {} };
     const api = {
       getAvailableCommands: () =>
         mounted ? ['RENDER_PLAN', 'ADD_PANEL', 'UPDATE_DASHBOARD_SETTINGS'] : ['RENDER_PLAN'],
       getPayloadSchema: () => null,
-      execute: jest.fn(async (m: { type: string }) =>
-        m.type === 'GET_SPEC' ? { success: true, data: { spec: { elements: {} } } } : { success: true }
-      ),
+      execute: jest.fn(async (m: { type: string; payload?: any }) => {
+        live = m.type === 'APPLY_SPEC' ? m.payload.spec : live;
+        return m.type === 'GET_SPEC' ? { success: true, data: { spec: live } } : { success: true };
+      }),
     };
     const tools = buildClientTools({ mutationApi: api });
     const read = tools.find((t) => t.definition.function.name === 'get_current')!;
@@ -208,7 +212,7 @@ describe('client tools', () => {
     );
     expect(locationService.push).toHaveBeenCalledWith('/dashboard/new');
     expect(result.isError).toBe(false);
-    expect(result.text).toContain('Applied "Kit4" (1 panels, time now-7d to now)');
+    expect(result.text).toContain('Applied "Kit4" (a new dashboard, 1 panels, time now-7d to now)');
     const applied = (api.execute as jest.Mock).mock.calls.find((c) => c[0].type === 'APPLY_SPEC')[0].payload.spec;
     expect(applied.elements['panel-1'].spec.data.spec.queries[0].spec.query).toMatchObject({
       datasource: { name: 'pg' },
@@ -435,6 +439,13 @@ describe('navigation', () => {
     expect(await navigate('/', signal, { timeoutMs: 1 })).toBe(false);
   });
 
+  it('stops waiting at once when it was stopped before', async () => {
+    router.stuck = true;
+    const stopped = new AbortController();
+    stopped.abort();
+    await expect(navigate('/explore', stopped.signal)).rejects.toThrow('Aborted');
+  });
+
   it('accepts redirects in navigate_to and reports where the user ended up', async () => {
     router.redirect = '/connections/datasources';
     const tool = buildClientTools({}).find((t) => t.definition.function.name === 'navigate_to')!;
@@ -452,15 +463,17 @@ function liveApi(specs: Record<string, Record<string, unknown>>) {
     applied,
     getAvailableCommands: () => ['ADD_PANEL', 'GET_SPEC', 'APPLY_SPEC', 'GET_DASHBOARD_INFO'],
     getPayloadSchema: () => null,
-    execute: jest.fn(async (m: { type: string; payload: any }) => {
+    execute: jest.fn(async (m: { type: string; payload: any }): Promise<any> => {
       const uid = router.path.split('/')[2];
       if (m.type === 'GET_SPEC') {
         return specs[uid] ? { success: true, data: { spec: specs[uid] } } : { success: false, error: 'none' };
       }
       if (m.type === 'APPLY_SPEC') {
         applied.push(m.payload);
+        specs[uid] = m.payload.spec;
       }
-      return { success: true, data: { uid } };
+      // A new dashboard ("/dashboard/new") has no uid yet.
+      return { success: true, data: { uid: uid === 'new' ? '' : uid } };
     }),
   };
 }
@@ -537,6 +550,103 @@ describe('dashboard tools', () => {
     expect(api.applied).toEqual([]);
   });
 
+  const dashboard = {
+    title: 'Fresh',
+    panels: [
+      { type: 'stat', title: 'a' },
+      { id: '7', type: 'stat', title: 'b' },
+    ],
+  };
+
+  it('creates in the new dashboard, not in an empty one that is still going away', async () => {
+    const specs = { 'node-exporter': specOf('Empty', 0), new: specOf('New dashboard', 0) };
+    const api = liveApi(specs);
+    let asked = 0;
+    const execute = api.execute.getMockImplementation()!;
+    api.execute.mockImplementation(async (m) => {
+      // The old scene answers for a moment after the page changed.
+      const old = router.path === '/dashboard/new' && asked < 2;
+      if (m.type === 'GET_DASHBOARD_INFO' && old) {
+        asked++;
+        return { success: true, data: { uid: 'node-exporter' } };
+      }
+      return old && m.type === 'GET_SPEC'
+        ? { success: true, data: { spec: specs['node-exporter'] } }
+        : m.type === 'APPLY_SPEC' && old
+          ? { success: true }
+          : execute(m);
+    });
+    const result = await toolOf(api, 'create_dashboard').run({ dashboard }, signal);
+    expect(result.isError).toBe(false);
+    expect(Object.keys(specs.new.elements)).toHaveLength(2);
+  });
+
+  it('does not report panels without a numeric id as lost', async () => {
+    const api = liveApi({ new: specOf('New dashboard', 0) });
+    const result = await toolOf(api, 'create_dashboard').run({ dashboard }, signal);
+    expect(result.text).toContain('Applied "Fresh" (a new dashboard, 2 panels');
+    expect(result.text).not.toContain('No effect');
+  });
+
+  it('says so when the page has nothing of what was applied', async () => {
+    const api = liveApi({ new: specOf('New dashboard', 0) });
+    const execute = api.execute.getMockImplementation()!;
+    api.execute.mockImplementation(async (m) => (m.type === 'APPLY_SPEC' ? { success: true } : execute(m)));
+    const result = await toolOf(api, 'create_dashboard').run({ dashboard }, signal);
+    expect(result).toMatchObject({ isError: true, text: expect.stringContaining('has no panels') });
+  });
+
+  it('refuses to create over an unsaved new dashboard, and names it', async () => {
+    router.path = '/dashboard/new';
+    const api = liveApi({ new: specOf('Draft') });
+    const result = await toolOf(api, 'create_dashboard').run({ dashboard }, signal);
+    expect(result).toMatchObject({ isError: true, text: expect.stringContaining('"Draft", is already open') });
+    expect(api.applied).toEqual([]);
+  });
+
+  it('refuses the whole JSON of another dashboard than the open one, unless told where it goes', async () => {
+    const api = liveApi({ 'node-exporter': specOf('Exporter') });
+    const edit = (args: object) => toolOf(api, 'edit_dashboard').run({ ...args }, signal);
+    const other = { ...dashboard, uid: 'node' };
+    const refused = await edit({ dashboard: other });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(/"node".*"node-exporter" is open/);
+    expect(api.applied).toEqual([]);
+    expect((await edit({ dashboard: other, uid: 'node-exporter' })).text).toContain('(uid node-exporter, 2 panels');
+    expect((await edit({ dashboard: { ...other, uid: 'node-exporter', title: 'Same' } })).isError).toBe(false);
+  });
+
+  it('ends the wait for panel errors when stopped, and still reports the change', async () => {
+    const api = liveApi({ 'node-exporter': specOf('Exporter') });
+    api.getAvailableCommands = () => ['ADD_PANEL', 'GET_SPEC', 'APPLY_SPEC', 'GET_PANEL_ERRORS'];
+    const stop = new AbortController();
+    const running = toolOf(api, 'edit_dashboard').run({ operations: rename }, stop.signal);
+    setTimeout(() => stop.abort(), 20);
+    const start = Date.now();
+    expect(await running).toMatchObject({ isError: false, text: expect.stringContaining('Applied "New"') });
+    expect(Date.now() - start).toBeLessThan(1500);
+  });
+
+  it('tells panel errors from panels that are fine, empty or still loading', () => {
+    const spec = specOf('x', 2);
+    const none = { errors: [], noDataPanels: [], panelsChecked: 2, uncheckedPanels: [] };
+    expect(panelReport(none, spec)).toEqual(['No panel errors reported.']);
+    expect(
+      panelReport(
+        {
+          errors: [{ element: 'panel-1', title: 'Panel 1', errors: [{ source: 'query', message: 'bad query' }] }],
+          noDataPanels: [{ element: 'panel-2', title: 'Panel 2' }],
+          uncheckedPanels: [{ element: 'panel-2', reason: 'loading' }],
+        },
+        spec
+      )
+    ).toEqual([
+      'Panel errors (fix them with edit_dashboard): 1 "Panel 1": bad query.',
+      'Panels without data in this time range: 2 "Panel 2".',
+      'Not checked, because they haven\'t finished loading: 2 "Panel 2".',
+    ]);
+  });
+
   it('shows a large dashboard as an outline and its panels on request', async () => {
     const api = liveApi({ 'node-exporter': specOf('Exporter', 60) });
     const read = (args = {}) => toolOf(api, 'get_current').run(args, signal);
@@ -588,6 +698,74 @@ describe('alerting arguments', () => {
     expect(holds([{ __id: '1', type: 'email' }], [{ type: 'email' }])).toBe(true);
     expect(holds([{ type: 'email' }, {}], [{ type: 'email' }])).toBe(false);
     expect(holds({ name: '' }, { name: 'x' })).toBe(false);
+  });
+
+  it('puts secrets where the form saves them from, and clears the mark of the one they replace', () => {
+    const items = [
+      { type: 'webhook', settings: { url: 'u' }, secureFields: { password: true, 'tlsConfig.clientKey': true } },
+    ];
+    const [edited] = mergeIntegrations(items, [{ index: 0, secure_settings: { password: 'new' } }]);
+    expect(edited.settings).toEqual({ url: 'u', password: 'new' });
+    expect(edited.secureFields).toEqual({ password: '', 'tlsConfig.clientKey': true });
+    // A path or an object, and also when the model puts the secret in `settings`.
+    for (const change of [
+      { secure_settings: { 'tlsConfig.clientKey': 'k' } },
+      { secure_settings: { tlsConfig: { clientKey: 'k' } } },
+      { settings: { tlsConfig: { clientKey: 'k' } } },
+    ]) {
+      const [nested] = mergeIntegrations(items, [{ index: 0, ...change }]);
+      expect(nested.settings).toEqual({ url: 'u', tlsConfig: { clientKey: 'k' } });
+      expect(nested.secureFields).toEqual({ password: true, 'tlsConfig.clientKey': '' });
+    }
+    expect(mergeIntegrations([], [{ type: 'telegram', secure_settings: { bottoken: 't' } }])[0]).toMatchObject({
+      settings: { bottoken: 't' },
+    });
+    expect(items[0].secureFields.password).toBe(true);
+  });
+
+  it('starts empty when an integration gets another type', () => {
+    const items = [{ type: 'webhook', settings: { url: 'u' }, secureFields: { password: true } }];
+    expect(mergeIntegrations(items, [{ index: 0, type: 'email', settings: { addresses: 'a' } }])[0]).toMatchObject({
+      type: 'email',
+      settings: { addresses: 'a' },
+      secureFields: {},
+    });
+  });
+
+  it('never shows secrets that are filled in but not saved yet', () => {
+    const item = {
+      settings: { url: 'u', slackurl: 's', password: 'p', oauth2: { client_secret: 'c', token_url: 'https://t' } },
+      secureFields: { bottoken: true, slackurl: '' },
+    };
+    expect(splitSecrets(item)).toEqual({
+      settings: { url: 'u', oauth2: { token_url: 'https://t' } },
+      secrets: ['bottoken', 'slackurl', 'password', 'oauth2.client_secret'],
+    });
+    // A Slack address typed into the form is a secret before Grafana says so.
+    const settings = { url: 'https://hooks.example/T0/B0', recipient: '#ops' };
+    expect(splitSecrets({ type: 'slack', settings })).toEqual({ settings: { recipient: '#ops' }, secrets: ['url'] });
+    expect(splitSecrets({ type: 'webhook', settings }).settings).toEqual(settings);
+  });
+
+  it("keeps the negation of matchers in Alertmanager's own format", () => {
+    const m = (isEqual: boolean | undefined, isRegex: boolean) => ({ name: 'env', value: 'prod', isEqual, isRegex });
+    const matchers = [m(false, false), m(false, true), m(true, false), m(true, true), m(undefined, false)];
+    expect(silenceChanges({ matchers }).matchers.map((x: any) => x.operator)).toEqual(['!=', '!~', '=', '=~', '=']);
+  });
+
+  it('goes from one contact point to another through their list, or Grafana shows the first one again', async () => {
+    const open = buildClientTools({}).find((t) => t.definition.function.name === 'open_contact_point')!;
+    global.fetch = answer(200, { items: [{ metadata: { name: 'id-b' }, spec: { title: 'b' } }] });
+    const pushed = jest.mocked(locationService.push);
+    const form = '/alerting/notifications/receivers/id-b/edit?alertmanager=grafana';
+    router.path = '/alerting/notifications/receivers/id-a/edit';
+    pushed.mockClear();
+    await open.run({ name: 'b' }, signal);
+    expect(pushed.mock.calls).toEqual([['/alerting/notifications'], [form]]);
+    router.path = '/d/abc';
+    pushed.mockClear();
+    await open.run({ name: 'b' }, signal);
+    expect(pushed.mock.calls).toEqual([[form]]);
   });
 
   it("looks for contact points in the user's organization, and tells a refusal from a wrong name", async () => {

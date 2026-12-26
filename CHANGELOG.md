@@ -24,7 +24,14 @@
   - Edits apply only the differences, and the result names any panels, variables or annotations that were removed.
   - A wrong or missing dashboard uid is an error; the assistant no longer edits whatever is open.
   - Large dashboards are read as an outline with parts, and tall ones are captured in readable pieces.
-- **Alerting tools** keep a rule's group and timings, report arguments they can't use, and work in every organization.
+  - Panels can switch to a mixed data source without breaking their queries.
+  - Screenshots show every row, not only the first.
+  - A new dashboard is always built on the new page. If another unsaved one is open, the assistant says so.
+- **Alerting tools:**
+  - They keep a rule's group and timings, report arguments they can't use, and work in every organization.
+  - New passwords and tokens for contact points are saved. They used to be dropped, although the assistant said they were filled in.
+  - Secrets in an open contact point form are hidden from the model.
+  - Silences with "is not" matchers keep them, and several contact points or silences can be edited one after another.
 - **Configuration page:** it always shows the current settings; coming back to it used to show the ones from before the last save. Resetting the API key really removes it, and a saved key is never sent to another server. A save changes only what you edited, and tells you if someone else changed the same thing meanwhile.
 - **Security:**
   - Images from other sites in an answer become links. Loading them by itself could have sent data out if a dashboard or log line contained instructions for the model.

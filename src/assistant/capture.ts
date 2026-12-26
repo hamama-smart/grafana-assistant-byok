@@ -39,11 +39,19 @@ const MIN_FIT = 0.75;
 
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => {
+    const stop = () => {
       clearTimeout(t);
       reject(new DOMException('Aborted', 'AbortError'));
-    });
+    };
+    if (signal?.aborted) {
+      // An abort that already happened sends no event.
+      return reject(new DOMException('Aborted', 'AbortError'));
+    }
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', stop);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', stop, { once: true });
   });
 
 async function waitFor(cond: () => boolean, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
@@ -94,6 +102,27 @@ function dashboardTitle(): string {
 async function settle(signal?: AbortSignal) {
   await waitFor(() => document.querySelectorAll(LOADING).length === 0, 10000, signal);
   await sleep(400, signal);
+}
+
+/**
+ * The part of the page that has all panels. Dashboards with rows or tabs have
+ * a grid in each; there it is what holds them all, with the rows' titles.
+ */
+export function dashboardContent(panels: PanelInfo[], body: HTMLElement): HTMLElement {
+  const holdsAll = (el: HTMLElement) => panels.every((p) => el.contains(p.el));
+  let el = panels[0].el;
+  while (el !== body && el.parentElement && (el === panels[0].el || !holdsAll(el))) {
+    el = el.parentElement;
+  }
+  // A single panel's own box has no size of its own: take the grid it is in.
+  const grid = el.closest<HTMLElement>('.react-grid-layout');
+  el = grid && body.contains(grid) ? grid : el;
+  // All rows, not only the open one that has the panels.
+  for (let row = el.closest('.dashboard-row-wrapper'); row && body.contains(row);) {
+    el = row.parentElement ?? el;
+    row = el.closest('.dashboard-row-wrapper');
+  }
+  return el;
 }
 
 /** Scrolls through the dashboard so lazily rendered panels draw, then back. */
@@ -195,12 +224,13 @@ export async function capturePage(opts: CaptureOptions, signal?: AbortSignal): P
       await renderAllPanels(body, signal);
     }
     await settle(signal);
-    const grid =
-      body?.querySelector<HTMLElement>('.react-grid-layout') ?? body ?? document.querySelector<HTMLElement>('main');
-    if (!grid) {
-      throw new Error('Could not find the dashboard on the page.');
-    }
-    return render(grid, `dashboard "${title}" (${panels.length} panels)`, opts.part);
+    // Again, after scrolling: some may have been drawn only then.
+    const drawn = listPanels(body ?? document);
+    const shown = drawn.length ? drawn : panels;
+    const scope = body ?? document.querySelector<HTMLElement>('main') ?? document.body;
+    const tabs = [...scope.querySelectorAll('[role="tab"]')].filter((t) => !t.closest(PANEL));
+    const what = `${shown.length} panels${tabs.length > 1 ? ' in the open tab; the other tabs are not in the picture' : ''}`;
+    return render(dashboardContent(shown, scope), `dashboard "${title}" (${what})`, opts.part);
   }
   if (opts.panel) {
     throw new Error('No dashboard is open. Open the dashboard first (open_dashboard), then look at the panel.');

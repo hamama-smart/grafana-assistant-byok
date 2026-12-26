@@ -2,7 +2,7 @@
 
 **Supported:** Grafana **13.2 and later**. This is `grafanaDependency: ">=13.2.0"` in `src/plugin.json`.
 
-**Tested** with `dev/compat-test.sh`: 13.2.8, 13.3.3 and 13.4.0, all 38 checks passing, and 13.4.0 served under a sub-path (`SUBPATH=1`) (2026-12-26).
+**Tested** with `dev/compat-test.sh`: 13.2.8, 13.3.3 and 13.4.0, all 46 checks passing, and 13.4.0 served under a sub-path (`SUBPATH=1`) (2026-12-26).
 
 ## Why 13.2 is the minimum
 
@@ -25,7 +25,7 @@ The assistant never saves anything. Every `create_`/`edit_` tool puts the change
 | `open_dashboard`, `create_dashboard`, `edit_dashboard` | Dashboard Mutation API (`GET_SPEC`, `APPLY_SPEC`, `GET_PANEL_ERRORS`), a restricted API Grafana grants this plugin ID. Our converter turns classic dashboard JSON into the v2 spec (`src/assistant/dashboardJson.ts`). | **official** API; the converter is checked against Grafana's own conversion |
 | `create_alert_rule` | New alert rule form's `?defaults=` URL parameter. If a version ignores it, the tool fills the form instead. | **official** URL parameter |
 | `edit_alert_rule` | Fills the rule's edit form: the `react-hook-form` methods of `AlertRuleForm`, found through the form's React fiber. The edit page ignores `?defaults=` in 13.x, and its form has an empty `uid`, so the form is recognised by the URL and the saved title. | ⚠️ **Grafana internals** |
-| `create_contact_point`, `edit_contact_point` | Fills the contact point form (`name`, `items[]`: `type`, `settings`, `secureSettings`, `secureFields`, `disableResolveMessage`). The edit URL takes the receiver's resource name from `/apis/notifications.alerting.grafana.app/v1beta1/namespaces/default/receivers`. | ⚠️ **Grafana internals** |
+| `create_contact_point`, `edit_contact_point` | Fills the contact point form (`name`, `items[]`: `type`, `settings`, `secureFields`, `disableResolveMessage`). New secrets go into `settings` too; `secureFields` marks the ones already saved. The edit URL takes the receiver's resource name from `/apis/notifications.alerting.grafana.app/v1beta1/namespaces/default/receivers`. | ⚠️ **Grafana internals** |
 | `create_silence`, `edit_silence` | Fills the silence form (`matchers[]`, `comment`, `startsAt`, `endsAt`, `duration`, `id`). | ⚠️ **Grafana internals** |
 | `open_alert_rule`, `open_silence`, `open_contact_point`, `open_explore`, `open_notification_policies` | URLs: `/alerting/grafana/<uid>/view`, `/alerting/silence/<id>/view`, the receiver edit URL, `/explore?panes=…`, `/alerting/routes` | stable URLs |
 | `look_at_dashboard` | Screenshot of the page in the browser (`html-to-image`); finds panels by `data-viz-panel-key` / `data-testid="data-testid Panel header …"` | ⚠️ DOM details |

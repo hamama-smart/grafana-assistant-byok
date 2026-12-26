@@ -1,5 +1,5 @@
 import { toJpeg } from 'html-to-image';
-import { capturePage, findPanel, listPanels, splitHeight } from './capture';
+import { capturePage, dashboardContent, findPanel, listPanels, splitHeight } from './capture';
 
 jest.mock('html-to-image', () => ({ toJpeg: jest.fn(async () => 'data:,') }));
 jest.mock('@grafana/runtime', () => ({
@@ -56,6 +56,34 @@ describe('capturePage', () => {
     expect(shot).toMatchObject({ width: 1400, height: 1500, scale: 1, part: 2, parts: 6 });
     expect((toJpeg as jest.Mock).mock.lastCall[1].style.transform).toBe('translateY(-1500px)');
     await expect(capturePage({ part: 7 })).rejects.toThrow('it has 6');
+  });
+
+  it('says that only the open tab is in the picture', async () => {
+    const look = async (html: string) => {
+      document.body.innerHTML = `<main>${html}</main>`;
+      return (await capturePage({})).description;
+    };
+    expect(await look(panel('7', 'Water pH'))).toMatch(/\(1 panels\)$/);
+    expect(await look(`<a role="tab">1</a><a role="tab">2</a>${panel('7', 'Water pH')}`)).toContain('open tab');
+  });
+
+  it('takes all rows of a dashboard, closed ones too, and the grid of one without rows', () => {
+    const content = () => dashboardContent(listPanels(), document.querySelector('main')!).id;
+    const grid = (id: string, ...panels: string[]) =>
+      `<div class="react-grid-layout" id="${id}">${panels.map((p) => `<div>${p}</div>`).join('')}</div>`;
+    const row = (inside: string) => `<div class="dashboard-row-wrapper"><h2>Row</h2>${inside}</div>`;
+    const show = (html: string) => (document.body.innerHTML = `<main><div id="all">${html}</div></main>`);
+    show(grid('one', panel('1', 'a'), panel('2', 'b')));
+    expect(content()).toBe('one');
+    show(grid('one', panel('1', 'a')));
+    expect(content()).toBe('one');
+    show(row(grid('one', panel('1', 'a'))) + row(grid('two', panel('2', 'b'))));
+    expect(content()).toBe('all');
+    show(row(grid('one', panel('1', 'a'), panel('2', 'b'))) + row(''));
+    expect(content()).toBe('all');
+    // Auto grids have no element that names them.
+    show(`<div>${panel('1', 'a')}</div><div>${panel('2', 'b')}</div>`);
+    expect(content()).toBe('all');
   });
 
   it('splits between panels where it can', () => {

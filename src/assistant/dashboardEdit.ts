@@ -21,6 +21,7 @@ import {
   flatPanels,
   gridItem,
   groupPanels,
+  isMixed,
   isRow,
   list,
   mapLayout,
@@ -86,7 +87,9 @@ function applyListChanges(
   before: Json[],
   after: Json[],
   keyOf: (item: Json) => unknown,
-  convert: (item: Json) => Json | null
+  convert: (item: Json) => Json | null,
+  /** The same for a `before` item, where what surrounds it (e.g. the panel's data source) matters. */
+  convertOld = convert
 ): Json[] {
   const free = new Set(before.keys());
   const match = new Array<number | undefined>(after.length).fill(undefined);
@@ -113,7 +116,7 @@ function applyListChanges(
     if (!converted || i === undefined) {
       return converted ?? [];
     }
-    const old = convert(before[i]);
+    const old = convertOld(before[i]);
     // Another kind (e.g. a custom variable made a query one) shares nothing with the old one.
     return [old && old.kind === converted.kind ? applyChanges(original[i], old, converted) : converted];
   });
@@ -129,14 +132,41 @@ function content(p: Json): Json {
   return out;
 }
 
-/** Changing only a panel's own data source means its queries, which each name theirs, move with it. */
-function followPanelDatasource(before: Json, after: Json): Json {
-  if (!after.datasource || same(before.datasource, after.datasource) || !Array.isArray(after.targets)) {
+/**
+ * Changing only a panel's own data source means its queries, which each name
+ * theirs, move with it. Grafana stores only what the queries name, so a change
+ * that reaches none of them is worth a note.
+ */
+function followPanelDatasource(before: Json, after: Json, notes: string[]): Json {
+  if (!after.datasource || same(before.datasource, after.datasource)) {
     return after;
   }
-  const targets = after.targets.map((t: Json) =>
-    t.datasource && same(t.datasource, before.datasource) ? { ...t, datasource: after.datasource } : t
+  const old: Json[] = before.targets ?? [];
+  const given = list(after.targets, `panel ${after.id}: targets`);
+  if (isMixed(after.datasource)) {
+    // The queries stay where they are; those that name nothing used the panel's until now.
+    const targets = given.map((t) =>
+      t.datasource || !before.datasource ? t : { ...t, datasource: before.datasource }
+    );
+    if (same(targets, old)) {
+      notes.push(
+        `Panel ${label(after)}: "-- Mixed --" itself changes nothing. Give each query its own "datasource" in "targets"; Grafana then mixes them.`
+      );
+    }
+    return { ...after, targets };
+  }
+  const targets = given.map((t) =>
+    !t.datasource || isMixed(t.datasource) || same(t.datasource, before.datasource)
+      ? { ...t, datasource: after.datasource }
+      : t
   );
+  if (same(targets, old)) {
+    notes.push(
+      targets.length
+        ? `Panel ${label(after)}: its data source was not changed, because each query names its own. Change "datasource" in its "targets".`
+        : `Panel ${label(after)}: its data source was not changed, because it has no queries. Add "targets" first.`
+    );
+  }
   return { ...after, targets };
 }
 
@@ -170,7 +200,7 @@ function editElement(original: Json, before: Json, after: Json, resolve: TypeRes
     // The version belongs to the old panel type; empty means the installed one.
     delete to.pluginVersion;
   }
-  to = followPanelDatasource(from, to);
+  to = followPanelDatasource(from, to, notes);
   // Queries and transformations are matched one by one, the rest of the panel field by field.
   const shell = (p: Json) => {
     const el = panelElement(p, resolve);
@@ -194,7 +224,8 @@ function editElement(original: Json, before: Json, after: Json, resolve: TypeRes
             from.targets ?? [],
             list(to.targets, `${where}: targets`),
             (t) => t.refId,
-            (t) => panelQuery(t, to.datasource, resolve)
+            (t) => panelQuery(t, to.datasource, resolve),
+            (t) => panelQuery(t, from.datasource, resolve)
           ),
           transformations: applyListChanges(
             data.transformations ?? [],
@@ -219,7 +250,14 @@ const arrangement = (groups: PanelGroup[]) =>
 /** Changes one grid, or rows of grids: the layouts classic JSON can show. */
 function editGrid(layout: Json, view: ClassicView, after: Json, nameOf: (id: number) => string, notes: string[]): Json {
   const oldGroups = groupPanels(view.dash);
-  const groups = groupPanels(after);
+  const known = new Set(flatPanels(view.dash).map((p) => p.id));
+  const headers = list(after.panels, 'panels').filter(isRow);
+  // Right below a row's last panel is where the next header is: a new panel there belongs to the
+  // upper row, unless that one is closed and would hide it.
+  const groups = groupPanels(after, (p) => {
+    const above = headers.filter((r) => r.gridPos?.y < p.gridPos.y).sort((a, b) => b.gridPos.y - a.gridPos.y)[0];
+    return !known.has(p.id) && !above?.collapsed;
+  });
   if (same(arrangement(oldGroups), arrangement(groups))) {
     return layout;
   }
@@ -235,8 +273,11 @@ function editGrid(layout: Json, view: ClassicView, after: Json, nameOf: (id: num
       const name = nameOf(panel.id);
       const old = oldPlaces.get(panel.id);
       const item = gridItem(panel, name, pos);
-      if (old && old.row?.id !== g.row?.id && view.rows.size) {
-        notes.push(`Panel ${label(panel)} is now ${g.row ? `in row "${g.row.title ?? ''}"` : 'above the first row'}.`);
+      if (view.rows.size && (!old || old.row?.id !== g.row?.id)) {
+        const where = g.row
+          ? `in row "${g.row.title ?? ''}"${g.row.collapsed ? ' (closed, so the panel is hidden)' : ''}`
+          : 'above the first row';
+        notes.push(`${old ? 'Panel' : 'New panel'} ${label(panel)} is now ${where}.`);
       }
       return old && oldItems.has(name)
         ? applyChanges(oldItems.get(name), gridItem(old.panel, name, old.pos), item)

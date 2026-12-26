@@ -166,6 +166,19 @@ describe('new dashboards', () => {
     expect(spec.variables.map((v: any) => v.kind)).toEqual(['AdhocVariable', 'SwitchVariable', 'GroupByVariable']);
   });
 
+  it('never gives a query the "-- Mixed --" data source', () => {
+    const targets = [{ refId: 'A', datasource: { type: 'prometheus', uid: 'p' } }, { refId: 'B' }];
+    const { spec } = classicToV2({
+      title: 'x',
+      panels: [{ type: 'stat', datasource: { type: 'datasource', uid: '-- Mixed --' }, targets }],
+    });
+    expect(spec.elements['panel-1'].spec.data.spec.queries.map((q: any) => q.spec.query)).toMatchObject([
+      { group: 'prometheus', datasource: { name: 'p' } },
+      { group: '' },
+    ]);
+    expect(JSON.stringify(spec)).not.toContain('Mixed');
+  });
+
   it('refuses something that should be a list', () => {
     expect(() => classicToV2({ title: 'x', templating: { list: { '-': {} } } })).toThrow('must be a list');
   });

@@ -76,12 +76,16 @@ export function list(value: unknown, where: string): Json[] {
   return value;
 }
 
+/** "-- Mixed --" on a panel only means that its queries name their own data sources; no query can use it. */
+export const isMixed = (ref: any) => dsRef(ref).uid === '-- Mixed --';
+
 export function panelQuery(target: Json, panelDs: any, resolve: TypeResolver): Json {
   const { refId, datasource, hide, ...rest } = target;
+  const ds = [datasource, panelDs].find((ref) => ref && !isMixed(ref));
   return {
     kind: 'PanelQuery',
     spec: {
-      query: { kind: 'DataQuery', version: 'v0', ...dsFields(datasource ?? panelDs, resolve), spec: rest },
+      query: { kind: 'DataQuery', version: 'v0', ...dsFields(ds, resolve), spec: rest },
       refId: refId ?? 'A',
       hidden: Boolean(hide),
     },
@@ -464,11 +468,22 @@ function placeMissing(panels: Json[], top = 0) {
   }
 }
 
-/** Sorts classic panels into rows, with positions relative to the row (as v2 layouts have them). */
-export function groupPanels(dash: Json): PanelGroup[] {
+/**
+ * Sorts classic panels into rows, with positions relative to the row (as v2
+ * layouts have them). A row header is as wide as the dashboard, so a panel
+ * can't really be at its height: `isAbove` says which ones there were meant for
+ * the end of the row above.
+ */
+export function groupPanels(dash: Json, isAbove: (p: Json) => boolean = () => false): PanelGroup[] {
   const panels = [...list(dash.panels, 'panels')];
   placeMissing(panels);
-  panels.sort((a, b) => a.gridPos.y - b.gridPos.y || (a.gridPos.x ?? 0) - (b.gridPos.x ?? 0));
+  const order = (p: Json) => (isRow(p) ? 1 : isAbove(p) ? 0 : 2);
+  panels.sort(
+    (a, b) =>
+      a.gridPos.y - b.gridPos.y ||
+      (panels.some((r) => isRow(r) && r.gridPos.y === a.gridPos.y) ? order(a) - order(b) : 0) ||
+      (a.gridPos.x ?? 0) - (b.gridPos.x ?? 0)
+  );
   const groups: PanelGroup[] = [];
   const add = (group: PanelGroup, panel: Json, top: number) => {
     const g = panel.gridPos;

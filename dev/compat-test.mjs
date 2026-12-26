@@ -81,7 +81,11 @@ const path = () => new URL(page.url()).pathname.slice(prefix.length);
 const admin = async (method, p, body) => {
   const res = await fetch(`${base}${p}`, {
     method,
-    headers: { 'Content-Type': 'application/json', Authorization: `Basic ${btoa('admin:admin')}` },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Basic ${btoa('admin:admin')}`,
+      'X-Disable-Provenance': 'true',
+    },
     body: body && JSON.stringify(body),
   });
   if (!res.ok) {
@@ -294,6 +298,12 @@ await saveV2(
     spec: { items: many.map((i) => place(`panel-${i}`, (i - 1) * 6)) },
   })
 );
+await saveV2(`${dash}-empty`, v2Spec('Compat empty', {}, { kind: 'GridLayout', spec: { items: [] } }));
+await admin('POST', '/api/v1/provisioning/contact-points', {
+  name: 'Compat secret',
+  type: 'webhook',
+  settings: { url: 'http://127.0.0.1:9/compat', username: 'compat', password: 'old-secret' },
+});
 // A model that accepts images, so look_at_dashboard is offered (it is never called).
 await admin('POST', '/api/plugins/grafana-assistant-app/settings', {
   enabled: true,
@@ -338,8 +348,9 @@ const before = {
   rules: (await api('/api/v1/provisioning/alert-rules')).length,
 };
 
-// Open the side chat on the dashboard (mounts the tools hook).
-await page.goto(`${base}/d/${dash}`);
+// Open the side chat on a dashboard (mounts the tools hook): an empty one, loaded
+// just now, which create_dashboard must not take for the new one.
+await page.goto(`${base}/d/${dash}-empty`);
 await page.waitForTimeout(3000);
 await page
   .getByRole('button', { name: /Grafana Assistant/ })
@@ -383,7 +394,36 @@ check(
   expected.filter((n) => !names.includes(n)).join(',')
 );
 
-let r = await run('get_current');
+const noIds = (name) => ({
+  title: name,
+  panels: ['First', 'Second'].map((title) => ({
+    type: 'timeseries',
+    title,
+    datasource: { type: 'grafana-testdata-datasource', uid: ds },
+    targets: [{ refId: 'A', scenarioId: 'random_walk' }],
+  })),
+});
+const liveTitles = async () => Object.values((await liveSpec()).elements).map((e) => e.spec.title);
+let r = await run('create_dashboard', { dashboard: noIds('From empty') });
+let shownTitles = await liveTitles();
+check(
+  'create_dashboard from an empty dashboard, with panels that have no ids',
+  !r.isError &&
+    path().startsWith('/dashboard/new') &&
+    shownTitles.join() === 'First,Second' &&
+    !/No effect/.test(r.text),
+  `${path()} ${shownTitles} ${r.text}`
+);
+check('a dashboard without errors is not reported with panel errors', !/Panel errors/.test(r.text), r.text);
+r = await run('create_dashboard', { dashboard: noIds('Second one') });
+shownTitles = (await liveSpec()).title;
+check(
+  'create_dashboard refuses to replace an unsaved new dashboard',
+  r.isError && /"From empty", is already open/.test(r.text) && shownTitles === 'From empty',
+  `${shownTitles} ${r.text}`
+);
+await run('open_dashboard', { uid: dash });
+r = await run('get_current');
 /** A tool's answer as JSON; empty when it is an error or cut off, so the check fails instead of the script. */
 const json = (text) => {
   try {
@@ -510,6 +550,38 @@ check(
   r.text
 );
 
+await run('open_dashboard', { uid: dash });
+r = await run('edit_dashboard', {
+  operations: [
+    { op: 'replace', path: '/panels/id=1/datasource', value: { type: 'datasource', uid: '-- Mixed --' } },
+    {
+      op: 'add',
+      path: '/panels/id=1/targets/-',
+      value: { refId: 'B', datasource: { type: 'grafana', uid: '-- Grafana --' }, queryType: 'randomWalk' },
+    },
+  ],
+});
+const sources = (await liveSpec()).elements['panel-1'].spec.data.spec.queries.map((q) => q.spec.query.datasource?.name);
+check('edit makes a panel mixed without touching its first query', sources.join() === `${ds},-- Grafana --`, sources);
+
+// Every row is in the picture, not only the first.
+await run('open_dashboard', { uid: `${dash}-rows` });
+r = await run('look_at_dashboard');
+const rowsImage = r.image;
+const rowsSize = Number(r.text.match(/×(\d+) px/)?.[1]);
+const rowsSpan = await page.evaluate(() => {
+  const boxes = [...document.querySelectorAll('[data-viz-panel-key]')].map((el) => el.getBoundingClientRect());
+  return Math.max(...boxes.map((b) => b.bottom)) - Math.min(...boxes.map((b) => b.top));
+});
+check(
+  'look_at_dashboard: all rows',
+  !r.isError && rowsSpan > 700 && rowsSize >= rowsSpan,
+  `${r.text} panels span ${rowsSpan} px`
+);
+if (process.env.SHOTS && rowsImage) {
+  writeFileSync(`${process.env.SHOTS}/rows.jpg`, Buffer.from(rowsImage.split(',')[1], 'base64'));
+}
+
 await run('open_dashboard', { uid: `${dash}-large` });
 r = await run('get_current');
 cur = json(r.text);
@@ -633,6 +705,58 @@ check(
   'get_current (contact point form)',
   cur.kind === 'contact_point' && cur.form?.integrations?.[0]?.type === 'webhook',
   cur.kind
+);
+
+// Secrets must be in what the form sends. The save is caught and never reaches Grafana.
+const savedSecret = async () => {
+  let sent = null;
+  const catchSave = (route) => {
+    if (route.request().method() === 'GET') {
+      return route.fallback();
+    }
+    sent = route.request().postData();
+    return route.fulfill({ status: 500, contentType: 'application/json', body: '{"message":"compat test"}' });
+  };
+  const receivers = (u) => /receivers|contact-points|alertmanager/.test(u.pathname);
+  await page.route(receivers, catchSave);
+  await page
+    .getByRole('button', { name: /save contact point/i })
+    .click({ timeout: 5000 })
+    .catch(() => {});
+  for (let i = 0; i < 20 && sent === null; i++) {
+    await page.waitForTimeout(250);
+  }
+  await page.unroute(receivers, catchSave);
+  return json(sent ?? '').spec?.integrations?.[0];
+};
+r = await run('edit_contact_point', {
+  name: 'Compat secret',
+  integrations: [{ index: 0, secure_settings: { password: 'new-secret' } }],
+});
+cur = json((await run('get_current')).text);
+let sent = await savedSecret();
+check(
+  'edit_contact_point: a new secret is saved, and the other settings stay',
+  !r.isError &&
+    sent?.settings?.password === 'new-secret' &&
+    sent.settings.username === 'compat' &&
+    !sent.secureFields?.password,
+  `${path()} ${r.text} ${JSON.stringify(sent)}`
+);
+check(
+  'get_current hides a secret that is filled in',
+  cur.form?.integrations?.[0]?.secrets_set?.includes('password') && !JSON.stringify(cur).includes('new-secret'),
+  JSON.stringify(cur.form)
+);
+r = await run('create_contact_point', {
+  name: 'Compat telegram',
+  integrations: [{ type: 'telegram', settings: { chatid: '1' }, secure_settings: { bottoken: 'new-token' } }],
+});
+sent = await savedSecret();
+check(
+  'create_contact_point: the secret is saved',
+  !r.isError && sent?.settings?.bottoken === 'new-token' && sent.settings.chatid === '1',
+  JSON.stringify(sent ?? r.text)
 );
 
 r = await run('create_silence', {

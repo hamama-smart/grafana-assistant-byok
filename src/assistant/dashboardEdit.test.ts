@@ -246,6 +246,100 @@ describe('editing a dashboard', () => {
     });
   });
 
+  describe('data source of a panel', () => {
+    const queries = (spec: Json) =>
+      spec.elements['panel-1'].spec.data.spec.queries.map(({ spec: q }: Json) => [
+        q.refId,
+        q.query.group,
+        q.query.datasource?.name,
+      ]);
+    const mixed = { type: 'datasource', uid: '-- Mixed --' };
+    const set = (value: Json) => ({ op: 'replace' as const, path: '/panels/id=1/datasource', value });
+    const addTarget = (value: Json) => ({ op: 'add' as const, path: '/panels/id=1/targets/-', value });
+    /** The panel's queries with these (undefined: the default data source). */
+    const withQueries = (...names: Array<string | undefined>) => {
+      const spec = base();
+      const data = spec.elements['panel-1'].spec.data.spec;
+      const [first] = data.queries;
+      data.queries = names.map((name, i) => {
+        const { datasource: _, ...query } = clone(first.spec.query);
+        const ds = name ? { group: typeOf(name), datasource: { name } } : { group: '' };
+        return { ...first, spec: { ...first.spec, refId: 'ABC'[i], query: { ...query, ...ds } } };
+      });
+      return spec;
+    };
+
+    it('keeps every query where it was when it becomes mixed', () => {
+      const { spec, notes } = patch(
+        withQueries('prom'),
+        set(mixed),
+        addTarget({ refId: 'B', datasource: { uid: 'pg' } }),
+        addTarget({ refId: 'C' })
+      );
+      expect(queries(spec)).toEqual([
+        ['A', typeOf('prom'), 'prom'],
+        ['B', 'postgres', 'pg'],
+        ['C', typeOf('prom'), 'prom'],
+      ]);
+      expect(notes).toEqual([]);
+      const fromDefault = patch(
+        withQueries(undefined),
+        set(mixed),
+        addTarget({ refId: 'B', datasource: { uid: 'pg' } })
+      );
+      expect(queries(fromDefault.spec)).toEqual([
+        ['A', '', undefined],
+        ['B', 'postgres', 'pg'],
+      ]);
+      expect(patch(withQueries('prom'), set(mixed))).toMatchObject({
+        changed: false,
+        notes: [expect.stringContaining('Mixed')],
+      });
+    });
+
+    it('moves queries that used the default data source', () => {
+      const { spec, notes } = patch(withQueries(undefined, undefined), set({ uid: 'pg' }));
+      expect(queries(spec)).toEqual([
+        ['A', 'postgres', 'pg'],
+        ['B', 'postgres', 'pg'],
+      ]);
+      expect(notes).toEqual([]);
+    });
+
+    it('says so when the change reached no query', () => {
+      expect(patch(withQueries(), set({ uid: 'pg' }))).toMatchObject({
+        changed: false,
+        notes: [expect.stringContaining('has no queries')],
+      });
+      const spec = withQueries(undefined, 'pg');
+      expect(patch(spec, { op: 'replace', path: '/panels/id=1/title', value: 'x' }).notes).toEqual([]);
+    });
+  });
+
+  it('puts a new panel right below a row into that row, and names the row of every new panel', () => {
+    const spec = base();
+    spec.layout.spec.rows[1].spec.collapse = false;
+    const header = v2ToClassic(spec)
+      .panels.filter((p: Json) => p.type === 'row')
+      .pop();
+    const add = (id: number, y: number) => ({
+      op: 'add' as const,
+      path: '/panels/-',
+      value: { id, type: 'stat', title: 'New', gridPos: { x: 0, y, w: 12, h: 4 } },
+    });
+    const { spec: out, notes } = patch(spec, add(8, header.gridPos.y), add(9, header.gridPos.y + 1));
+    const [first, second] = out.layout.spec.rows.map((r: Json) =>
+      r.spec.layout.spec.items.map((i: Json) => i.spec.element.name)
+    );
+    expect(first).toContain('panel-8');
+    expect(second).toContain('panel-9');
+    expect(second).not.toContain('panel-8');
+    expect(notes).toEqual([
+      expect.stringMatching(/New panel 8 "New" is now /),
+      'New panel 9 "New" is now in row "Rest".',
+    ]);
+  });
+
   it('forgets the old plugin version when the panel type changes', () => {
     const { spec } = patch(base(), { op: 'replace', path: '/panels/id=1/type', value: 'stat' });
     expect(spec.elements['panel-1'].spec.vizConfig).toMatchObject({ group: 'stat', version: '' });
@@ -281,7 +375,7 @@ describe('editing a dashboard', () => {
       ['panel-3', 0],
       ['panel-4', 8],
     ]);
-    expect(notes).toEqual([]);
+    expect(notes).toEqual(['New panel 4 "New" is now in row "Rest" (closed, so the panel is hidden).']);
   });
 
   it('changes and removes repeats', () => {
