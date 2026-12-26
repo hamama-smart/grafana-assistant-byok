@@ -9,7 +9,6 @@ jest.mock('@grafana/runtime', () => ({
   getBackendSrv: () => ({ get: (...a: unknown[]) => get(...a), post: (...a: unknown[]) => post(...a) }),
 }));
 jest.mock('../chat/useAssistant', () => ({ resetAssistantCaches: jest.fn() }));
-jest.mock('../chat/SettingsPanel', () => ({ saveOrgRules: jest.fn() }));
 
 let stored: object;
 const URL_A = 'https://a.example/v1';
@@ -103,11 +102,40 @@ describe('configuration page', () => {
     expect(await screen.findByLabelText('Input price of One')).toBeInTheDocument();
   });
 
-  it('checks the key against the server that is saved now, not when the page opened', async () => {
+  it('leaves alone what another admin changed, and shows it', async () => {
     await show();
-    stored = { ...stored, jsonData: { providerUrl: 'https://new.example/v1' } };
+    const jsonData = {
+      providerUrl: 'https://new.example/v1',
+      models: [
+        { id: 'one', label: 'One', reasoning: false, promptPrice: 1, completionPrice: 2 },
+        { id: 'two', label: 'Two', reasoning: true },
+      ],
+      defaultModel: 'two',
+      defaultEffort: 'high',
+      orgRules: [{ id: 'a', text: 'Use Celsius', enabled: true }],
+    };
+    stored = { ...stored, jsonData };
     save();
-    await screen.findByText(/saved API key is for new\.example/);
+    await screen.findByText('Saved');
+    // Nor does what the page suggested for the unset default model and effort replace it.
+    expect(settings().jsonData).toEqual(jsonData);
+    expect(screen.getByDisplayValue('https://new.example/v1')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('two')).toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      'models',
+      () => type(screen.getByPlaceholderText('Shown in the picker'), 'Mine'),
+      /changed the recommended models/,
+    ],
+    ['server', () => type(screen.getByDisplayValue(URL_A), 'https://a.example/v2'), /changed the API URL/],
+  ])('does not overwrite the %s that another admin changed', async (_name, edit, message) => {
+    await show();
+    stored = { ...stored, jsonData: { providerUrl: 'https://new.example/v1', models: [{ id: 'two', label: 'Two' }] } };
+    edit();
+    save();
+    expect(await screen.findByText(message)).toBeInTheDocument();
     expect(settings()).toBeUndefined();
   });
 

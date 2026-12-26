@@ -282,8 +282,7 @@ export function ChatView({ variant, request, presentation }: Props) {
       )}
       {store.isUnsaved(state.current.id) && (
         <Alert title="This conversation isn’t saved" severity="warning" className={styles.alert}>
-          Your browser’s storage is full, so it will be gone when you close this page. Delete older conversations to
-          make room.
+          Your browser has no room for it, so it will be gone when you close this page. Copy what you need from it.
         </Alert>
       )}
       {health.state === 'ok' && !a.mcpEnabled && (

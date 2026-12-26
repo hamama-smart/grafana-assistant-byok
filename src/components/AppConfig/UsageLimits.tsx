@@ -252,6 +252,12 @@ export function UsageLimits({ saved, revision }: Props) {
           {usage.notSaved} Until then, the count starts over when Grafana restarts.
         </Alert>
       )}
+      {limited && usage?.noIDs && (
+        <Alert severity="warning" title="Users can get around their limit">
+          Grafana can’t sign its ID tokens, so users are told apart by login, and changing it starts a new count. This
+          usually means that Grafana’s secret_key was changed; its log has the details.
+        </Alert>
+      )}
       {usageError && (
         <Alert severity="warning" title="Couldn’t read this month’s usage">
           {usageError}

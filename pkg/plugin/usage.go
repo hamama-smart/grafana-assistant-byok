@@ -49,7 +49,9 @@ func loginKey(login string) string { return "login:" + login }
 
 // identify returns who sent the request. Users can change their login
 // themselves, even to a colleague's email, so what counts is the permanent ID.
-// Grafana puts it in a token it adds to each request, replacing any the browser sent.
+// Grafana puts it in a token it adds to each request, replacing any the browser
+// sent. A server whose signing key can't be read (its secret_key was changed)
+// sends none, and then the login has to do; admins are told (see noIDs).
 func identify(r *http.Request, user *backend.User) userID {
 	return userID{UID: tokenUID(r.Header.Get(backend.GrafanaUserSignInTokenHeaderName)), Login: user.Login}
 }
@@ -420,6 +422,8 @@ func (a *App) handleAllUsage(w http.ResponseWriter, r *http.Request) {
 		"users":    users,
 		"notSaved": notSaved,
 		"unpriced": a.unpriced(r.Context()),
+		// Users are told apart by login only, so renaming gets around a limit.
+		"noIDs": identify(r, backend.UserFromContext(r.Context())).UID == "",
 	})
 }
 

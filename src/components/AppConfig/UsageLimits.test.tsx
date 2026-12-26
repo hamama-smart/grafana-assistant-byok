@@ -106,9 +106,10 @@ describe('usage limits', () => {
   });
 
   it('warns about models without a price and unsaved usage', async () => {
-    usage = { ...usage, unpriced: ['Local Llama'], notSaved: 'No service account.' };
+    usage = { ...usage, unpriced: ['Local Llama'], notSaved: 'No service account.', noIDs: true };
     await show({ default: 5, users: [] });
     expect(screen.getByText(/can’t use Local Llama/)).toBeInTheDocument();
     expect(screen.getByText(/No service account\./)).toBeInTheDocument();
+    expect(screen.getByText('Users can get around their limit')).toBeInTheDocument();
   });
 });

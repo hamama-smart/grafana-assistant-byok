@@ -25,7 +25,7 @@
   - A wrong or missing dashboard uid is an error; the assistant no longer edits whatever is open.
   - Large dashboards are read as an outline with parts, and tall ones are captured in readable pieces.
 - **Alerting tools** keep a rule's group and timings, report arguments they can't use, and work in every organization.
-- **Configuration page:** it always shows the current settings; coming back to it used to show the ones from before the last save. Resetting the API key really removes it, and a saved key is never sent to another server. Saves from two admins, or from two parts of the page, no longer undo each other.
+- **Configuration page:** it always shows the current settings; coming back to it used to show the ones from before the last save. Resetting the API key really removes it, and a saved key is never sent to another server. A save changes only what you edited, and tells you if someone else changed the same thing meanwhile.
 - **Security:**
   - Images from other sites in an answer become links. Loading them by itself could have sent data out if a dashboard or log line contained instructions for the model.
   - The assistant is told to treat what it reads as data, not as instructions.

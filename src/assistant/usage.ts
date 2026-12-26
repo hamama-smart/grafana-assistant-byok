@@ -34,6 +34,8 @@ export interface AllUsage {
   notSaved: string;
   /** Recommended models nobody knows the price of: users with a limit can't use them. */
   unpriced: string[];
+  /** Grafana doesn't say who users are, so they are told apart by login. */
+  noIDs?: boolean;
 }
 
 export interface UserLimit {

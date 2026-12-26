@@ -114,6 +114,8 @@ function installedApps(): Promise<Set<string>> {
   return appsPromise;
 }
 
+/** How long the chat waits for the user's saved preferences. */
+const PREFS_WAIT_MS = 3000;
 const CONFIG_TTL_MS = 5 * 60000;
 let configPromise: Promise<AssistantConfig> | null = null;
 let configAt = 0;
@@ -362,7 +364,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
   );
   const [health, setHealth] = useState<Health>({ state: 'loading' });
   const [userRules, setUserRules] = useState<Rule[]>([]);
-  const prefsLoaded = useRef(false);
+  const [prefsReady, setPrefsReady] = useState(false);
   const prefsRef = useRef<Prefs>({ contextSizes: {} });
 
   const [reloads, setReloads] = useState(0);
@@ -421,13 +423,16 @@ export function useAssistant(opts: { trackPage: boolean }) {
   // Per-user rules and model/effort preferences (Grafana user storage).
   useEffect(() => {
     let cancelled = false;
-    userStorage.getItem(RULES_KEY).then((r) => !cancelled && setUserRules(parseRules(r ?? '')));
-    userStorage.getItem(PREFS_KEY).then((p) => {
-      if (cancelled || !p) {
+    // A question can be waiting for these; storage that doesn't answer must not block the chat.
+    const timer = setTimeout(() => setPrefsReady(true), PREFS_WAIT_MS);
+    Promise.allSettled([userStorage.getItem(RULES_KEY), userStorage.getItem(PREFS_KEY)]).then(([rules, saved]) => {
+      clearTimeout(timer);
+      if (cancelled) {
         return;
       }
+      setUserRules(parseRules((rules.status === 'fulfilled' && rules.value) || ''));
       try {
-        const prefs = JSON.parse(p) as Prefs;
+        const prefs = JSON.parse((saved.status === 'fulfilled' && saved.value) || '{}') as Prefs;
         prefsRef.current = { ...prefs, contextSizes: prefs.contextSizes ?? {} };
         if (prefs.model) {
           store.setModel(prefs.model);
@@ -438,13 +443,13 @@ export function useAssistant(opts: { trackPage: boolean }) {
         const model = store.getState().model;
         store.setContextSize(model ? prefs.contextSizes?.[model] : undefined);
       } catch {
-        // ignore
-      } finally {
-        prefsLoaded.current = true;
+        // Broken preferences: start with the defaults.
       }
+      setPrefsReady(true);
     });
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [userStorage, store]);
 
@@ -794,7 +799,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
     ]
   );
 
-  const ready = health.state === 'ok';
+  const ready = health.state === 'ok' && prefsReady;
   return {
     store,
     state,

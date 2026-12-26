@@ -4,7 +4,7 @@ import { GrafanaTheme2 } from '@grafana/data';
 import { LinkButton, Text, useStyles2 } from '@grafana/ui';
 import { PLUGIN_ID } from '../../constants';
 import { Rule } from '../../assistant/rules';
-import { updateSettings } from '../../assistant/settings';
+import { saveOrgRules } from '../../assistant/settings';
 import type { OwnUsage } from '../../assistant/usage';
 import { RulesEditor } from '../rules/RulesEditor';
 import { UsageSummary } from '../usage/OwnUsage';
@@ -18,11 +18,6 @@ interface Props {
   onOrgRulesSaved: () => void;
   /** The user's usage this month, once known. */
   usage: OwnUsage | null;
-}
-
-/** Saves org rules into the plugin's jsonData, keeping the other settings (admin only; Grafana enforces it). */
-export async function saveOrgRules(rules: Rule[]) {
-  await updateSettings(() => ({ jsonData: { orgRules: rules } }));
 }
 
 export function SettingsPanel({ userRules, onSaveUserRules, orgRules, isAdmin, onOrgRulesSaved, usage }: Props) {
@@ -56,7 +51,7 @@ export function SettingsPanel({ userRules, onSaveUserRules, orgRules, isAdmin, o
           rules={orgRules}
           readOnly={!isAdmin}
           onSave={async (rules) => {
-            await saveOrgRules(rules);
+            await saveOrgRules(rules, orgRules);
             onOrgRulesSaved();
           }}
           placeholder="e.g. Sensor data is in the “Prod Postgres” data source"

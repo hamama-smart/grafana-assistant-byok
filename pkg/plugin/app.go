@@ -460,7 +460,6 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	payload, _ := json.Marshal(body)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer cancel()
 	// Stopping the answer stops the provider. If the answer was complete, only
@@ -473,33 +472,39 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 	})()
-	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.settings.ProviderURL+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	upReq.Header.Set("Authorization", "Bearer "+a.settings.apiKey)
-	upReq.Header.Set("Content-Type", "application/json")
-	upReq.Header.Set("Accept", "text/event-stream")
-	// OpenRouter attribution headers (optional).
-	upReq.Header.Set("X-Title", "Grafana Assistant (BYOK)")
-
-	resp, err := a.client.Do(upReq)
+	resp, err := a.askProvider(ctx, body)
 	if err != nil {
 		log.DefaultLogger.Warn("Provider request failed", "error", err)
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": unreachableMessage(a.settings.ProviderURL, err), "status": http.StatusBadGateway})
 		return
 	}
-	defer resp.Body.Close()
+	// The response may be replaced by a second one.
+	defer func() {
+		if resp != nil {
+			resp.Body.Close()
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		log.DefaultLogger.Warn("Provider error", "status", resp.StatusCode, "body", string(msg))
-		out := map[string]any{"error": statusMessage(resp.StatusCode), "status": resp.StatusCode, "detail": json.RawMessage(validJSONOr(msg))}
-		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s >= 0 {
-			out["retryAfter"] = s
+		if refusesReasoning(resp.StatusCode, msg) && dropReasoning(body) {
+			resp.Body.Close()
+			if resp, err = a.askProvider(ctx, body); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": unreachableMessage(a.settings.ProviderURL, err), "status": http.StatusBadGateway})
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				msg, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			}
 		}
-		writeJSON(w, http.StatusBadGateway, out)
-		return
+		if resp.StatusCode != http.StatusOK {
+			log.DefaultLogger.Warn("Provider error", "status", resp.StatusCode, "body", string(msg))
+			out := map[string]any{"error": statusMessage(resp.StatusCode), "status": resp.StatusCode, "detail": json.RawMessage(validJSONOr(msg))}
+			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s >= 0 {
+				out["retryAfter"] = s
+			}
+			writeJSON(w, http.StatusBadGateway, out)
+			return
+		}
 	}
 
 	// Relay the SSE stream, flushing each event so the browser sees tokens as they arrive.
@@ -564,6 +569,51 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func (a *App) askProvider(ctx context.Context, body map[string]any) (*http.Response, error) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.settings.ProviderURL+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.settings.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	// OpenRouter attribution headers (optional).
+	req.Header.Set("X-Title", "Grafana Assistant (BYOK)")
+	return a.client.Do(req)
+}
+
+const reasoningField = "reasoning_content"
+
+// refusesReasoning reports whether the provider refused a conversation because
+// of the reasoning in it. DeepSeek wants it back; Mistral and Groq don't know
+// the field, and get it when a conversation goes on with another model.
+func refusesReasoning(status int, msg []byte) bool {
+	return (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) && bytes.Contains(msg, []byte(reasoningField))
+}
+
+// dropReasoning removes the field from the messages, and reports whether there was any.
+func dropReasoning(body map[string]any) bool {
+	messages, _ := body["messages"].([]any)
+	dropped := false
+	for i, x := range messages {
+		raw, ok := x.(json.RawMessage)
+		if !ok {
+			continue
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil || m[reasoningField] == nil {
+			continue
+		}
+		delete(m, reasoningField)
+		messages[i], dropped = m, true
+	}
+	return dropped
 }
 
 // generationCost asks OpenRouter what a stopped answer cost. It knows a few

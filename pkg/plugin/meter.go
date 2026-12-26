@@ -108,7 +108,8 @@ func (m *streamMeter) event(line []byte) {
 	}
 	for _, c := range e.Choices {
 		d := c.Delta
-		m.finished = m.finished || c.FinishReason != ""
+		// OpenRouter's way to say that the provider failed, possibly before any work.
+		m.finished = m.finished || (c.FinishReason != "" && c.FinishReason != "error")
 		m.chars += utf8.RuneCountInString(d.Content) + utf8.RuneCountInString(d.Reasoning) + utf8.RuneCountInString(d.ReasoningContent)
 		for _, t := range d.ToolCalls {
 			m.chars += len(t.Function.Name) + len(t.Function.Arguments)

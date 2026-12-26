@@ -132,6 +132,23 @@ describe('ChatView', () => {
     saved(null);
   });
 
+  it('waits for the preferences before it sends a question by itself', async () => {
+    const saved: Record<string, string> = {
+      preferences: JSON.stringify({ model: 'm2', effort: 'high' }),
+      rules: JSON.stringify([{ id: 'r', text: 'Answer in Hebrew', enabled: true }]),
+    };
+    userStorage.getItem.mockImplementation((async (k: string) => {
+      await new Promise((r) => setTimeout(r, 100));
+      return saved[k] ?? saved.rules;
+    }) as never);
+    streamCompletion.mockResolvedValue({ content: 'Hi', reasoning: '', toolCalls: [], finishReason: 'stop' });
+    render(<ChatView variant="page" request={{ id: 1, prompt: 'Why?', autoSend: true } as never} />);
+    await waitFor(() => expect(streamCompletion).toHaveBeenCalled());
+    expect(streamCompletion.mock.calls[0][0]).toMatchObject({ model: 'm2' });
+    expect(JSON.stringify(streamCompletion.mock.calls[0][0].messages)).toContain('Answer in Hebrew');
+    userStorage.getItem.mockImplementation(async () => null);
+  });
+
   it('answers with thinking, tools, the chosen model and usage', async () => {
     streamCompletion
       .mockImplementationOnce(async (_req, onUpdate) => {

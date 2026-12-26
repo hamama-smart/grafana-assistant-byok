@@ -328,12 +328,48 @@ func TestManyAnswersAtOnceStayNearTheLimit(t *testing.T) {
 }
 
 func TestErrorInsteadOfAnAnswerIsFree(t *testing.T) {
-	a := chatApp(t, `{"id":"m","pricing":{"prompt":"1","completion":"1"}}`, `"limits":{"default":1}`,
-		func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, ": PROCESSING\n\ndata: {\"error\":{\"code\":429,\"message\":\"busy\"}}\n\n")
+	for _, event := range []string{
+		`{"error":{"code":429,"message":"busy"}}`,
+		`{"id":"gen-1","error":{"code":429,"message":"busy"},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}`,
+	} {
+		a := chatApp(t, `{"id":"m","pricing":{"prompt":"1","completion":"1"}}`, `"limits":{"default":1}`,
+			func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, ": PROCESSING\n\ndata: "+event+"\n\n")
+			})
+		assert.Equal(t, 200, askAs(a, context.Background(), "u1", "al").Code)
+		assert.Zero(t, usedBy("u1"), event)
+	}
+}
+
+func TestReasoningIsDroppedForProvidersThatRefuseIt(t *testing.T) {
+	var bodies []string
+	a := chatApp(t, `{"id":"m","pricing":{"prompt":"0","completion":"0"}}`, `"limits":{"default":1}`,
+		func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(b))
+			if bytes.Contains(b, []byte("reasoning_content")) {
+				writeJSON(w, 422, map[string]string{"detail": "messages.1.assistant.reasoning_content: Extra inputs are not permitted"})
+				return
+			}
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"cost\":0.25}}\n\n")
 		})
-	assert.Equal(t, 200, askAs(a, context.Background(), "u1", "al").Code)
-	assert.Zero(t, usedBy("u1"))
+	ask := func(message string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := signedIn("u1", `{"messages":[{"role":"user","content":"a"},`+message+`]}`)
+		a.handleChat(w, r.WithContext(backend.WithUser(context.Background(), &backend.User{Login: "al"})))
+		return w
+	}
+	w := ask(`{"role":"assistant","content":"b","reasoning_content":"","tool_calls":[{"id":"c1"}]}`)
+	assert.Equal(t, 200, w.Code)
+	assert.Contains(t, w.Body.String(), "hi")
+	assert.Len(t, bodies, 2)
+	assert.Contains(t, bodies[1], `"tool_calls":[{"id":"c1"}]`, "the rest of the message stays")
+	assert.Equal(t, Usage{Login: "al", Cost: 0.25, Requests: 1}, usedBy("u1"), "counted once")
+
+	// Nothing to drop: the provider's error is shown, not asked for again.
+	bodies = nil
+	assert.Equal(t, http.StatusBadGateway, ask(`{"role":"user","content":"what is reasoning_content?"}`).Code)
+	assert.Len(t, bodies, 1)
 }
 
 // stopAfter asks, and leaves as soon as the provider has sent its first part.
@@ -599,6 +635,13 @@ func TestChatEnforcesTheLimit(t *testing.T) {
 	assert.Equal(t, "vip", all.Users[0].Login)
 	assert.NotEmpty(t, all.NotSaved, "says that a restart loses the numbers")
 	assert.Empty(t, all.Unpriced)
+	r := signedIn("boss", "")
+	for token, want := range map[string]string{r.Header.Get("X-Grafana-Id"): `"noIDs":false`, "": `"noIDs":true`} {
+		r.Header.Set("X-Grafana-Id", token)
+		w := httptest.NewRecorder()
+		a.handleAllUsage(w, r.WithContext(backend.WithUser(context.Background(), &backend.User{Login: "x", Role: "Admin"})))
+		assert.Contains(t, w.Body.String(), want)
+	}
 
 	// Stopping an answer before the provider reports its cost doesn't make it free.
 	ctx, cancel := context.WithCancel(backend.WithUser(context.Background(), &backend.User{Login: "sly"}))

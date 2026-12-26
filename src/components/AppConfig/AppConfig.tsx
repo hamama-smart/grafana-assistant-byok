@@ -21,10 +21,17 @@ import { PLUGIN_ID } from '../../constants';
 import { Rule, cleanRules, parseRules } from '../../assistant/rules';
 import { formatTokens, parseTokens } from '../../assistant/budget';
 import { RulesEditor } from '../rules/RulesEditor';
-import { saveOrgRules } from '../chat/SettingsPanel';
 import { resetAssistantCaches } from '../chat/useAssistant';
 import { errorText } from '../errorText';
-import { PluginSettings, readSettings, updateSettings } from '../../assistant/settings';
+import {
+  PluginSettings,
+  checkRules,
+  checkUnchanged,
+  readSettings,
+  sameValue,
+  saveOrgRules,
+  updateSettings,
+} from '../../assistant/settings';
 import { parseDollars } from '../../assistant/usage';
 import { UsageLimits } from './UsageLimits';
 
@@ -213,10 +220,27 @@ export default function AppConfig(_props: AppConfigProps) {
   return settings ? <ConfigForm settings={settings} /> : <LoadingPlaceholder text="Loading the settings…" />;
 }
 
+/** The form's own fields, and what to call them. */
+const FIELDS = {
+  providerUrl: 'API URL',
+  models: 'recommended models',
+  defaultModel: 'default model',
+  defaultEffort: 'default reasoning effort',
+} as const;
+type Fields = Pick<JsonData, keyof typeof FIELDS>;
+const FIELD_NAMES = Object.keys(FIELDS) as Array<keyof Fields>;
+
+const cleanModels = (models: EditedModel[]): ModelRow[] =>
+  models
+    .filter((m) => m.id.trim())
+    .map(({ key: _key, ...m }) => ({ ...m, id: m.id.trim(), label: m.label.trim() || m.id.trim() }));
+
 function ConfigForm({ settings }: { settings: PluginSettings }) {
   const styles = useStyles2(getStyles);
   const { secureJsonFields } = settings;
   const jsonData = settings.jsonData as JsonData | undefined;
+  /** The settings the admin is looking at, to save only what they edit. */
+  const [seen, setSeen] = useState<Fields>(jsonData ?? {});
   const [providerUrl, setProviderUrl] = useState(jsonData?.providerUrl ?? DEFAULT_URL);
   const [apiKey, setApiKey] = useState('');
   const [keySet, setKeySet] = useState(Boolean(secureJsonFields?.apiKey));
@@ -230,6 +254,8 @@ function ConfigForm({ settings }: { settings: PluginSettings }) {
   );
   const [defaultModel, setDefaultModel] = useState(jsonData?.defaultModel ?? models[0]?.id);
   const [defaultEffort, setDefaultEffort] = useState(jsonData?.defaultEffort ?? 'low');
+  /** What the page suggested where nothing was saved yet. */
+  const [suggested] = useState<Fields>({ providerUrl, defaultModel, defaultEffort, models: cleanModels(models) });
   const [orgRules, setOrgRules] = useState<Rule[]>(parseRules(jsonData?.orgRules));
   const [orgDraft, setOrgDraft] = useState<Rule[] | null>(null);
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
@@ -322,9 +348,7 @@ function ConfigForm({ settings }: { settings: PluginSettings }) {
 
   const save = async () => {
     setStatus(null);
-    const clean = models
-      .filter((m) => m.id.trim())
-      .map(({ key: _key, ...m }) => ({ ...m, id: m.id.trim(), label: m.label.trim() || m.id.trim() }));
+    const clean = cleanModels(models);
     if (clean.length === 0) {
       setStatus({ ok: false, text: 'Add at least one model.' });
       return;
@@ -352,26 +376,63 @@ function ConfigForm({ settings }: { settings: PluginSettings }) {
     const removeKey = keyReset && !apiKey;
     setSaving(true);
     try {
-      await updateSettings((current) => {
-        const savedHost = hostOf((current.jsonData as JsonData | undefined)?.providerUrl ?? DEFAULT_URL);
-        if (current.secureJsonFields?.apiKey && !apiKey && !removeKey && hostOf(providerUrl) !== savedHost) {
+      const form: Fields = {
+        providerUrl: providerUrl.trim(),
+        models: clean,
+        defaultModel: clean.some((m) => m.id === defaultModel) ? defaultModel : clean[0].id,
+        defaultEffort,
+      };
+      const edited = FIELD_NAMES.filter(
+        // A new key is for the server on the page.
+        (f) => !sameValue(form[f], seen[f]) || (f === 'providerUrl' && apiKey)
+      );
+      let written = edited;
+      const saved = (await updateSettings((current) => {
+        const now = (current.jsonData ?? {}) as JsonData;
+        const isSuggestion = (f: keyof Fields) =>
+          seen[f] === undefined && now[f] !== undefined && sameValue(form[f], suggested[f]);
+        written = edited.filter((f) => !isSuggestion(f) || (f === 'providerUrl' && apiKey));
+        for (const f of written) {
+          checkUnchanged(now[f], seen[f], FIELDS[f]);
+        }
+        const savedHost = hostOf(now.providerUrl ?? DEFAULT_URL);
+        if (
+          written.includes('providerUrl') &&
+          current.secureJsonFields?.apiKey &&
+          !apiKey &&
+          !removeKey &&
+          hostOf(providerUrl) !== savedHost
+        ) {
           // Otherwise the next message would send the old provider's key to the new server.
           throw new Error(
             `The saved API key is for ${savedHost}. To use ${hostOf(providerUrl)}, click Reset next to the key and enter the key for it.`
           );
         }
+        const changes: JsonData = Object.fromEntries(written.map((f) => [f, form[f]]));
+        const all = changes.models ?? now.models ?? [];
+        if (!all.some((m) => m.id === (changes.defaultModel ?? now.defaultModel))) {
+          changes.defaultModel = all[0]?.id;
+        }
+        // Rules edited but not saved with their own button are saved too.
+        if (orgDraft) {
+          checkRules(current, orgRules);
+          changes.orgRules = cleanRules(orgDraft);
+        }
         return {
-          jsonData: {
-            providerUrl: providerUrl.trim(),
-            models: clean,
-            defaultModel: clean.some((m) => m.id === defaultModel) ? defaultModel : clean[0].id,
-            defaultEffort,
-            // Rules edited but not saved with their own button are saved too.
-            ...(orgDraft ? { orgRules: cleanRules(orgDraft) } : {}),
-          },
+          jsonData: { ...changes },
           ...(apiKey || removeKey ? { secureJsonData: { apiKey } } : {}),
         };
-      });
+      })) as JsonData;
+      // What someone else changed meanwhile shows up now.
+      setSeen(saved);
+      if (!written.includes('providerUrl')) {
+        setProviderUrl(saved.providerUrl ?? DEFAULT_URL);
+      }
+      if (!written.includes('models')) {
+        setModels((saved.models ?? []).map(withKey));
+      }
+      setDefaultModel(saved.defaultModel ?? '');
+      setDefaultEffort(saved.defaultEffort ?? 'low');
       if (apiKey) {
         setKeySet(true);
         setApiKey('');
@@ -602,7 +663,7 @@ function ConfigForm({ settings }: { settings: PluginSettings }) {
             onDraftChange={setOrgDraft}
             onSave={async (rules) => {
               try {
-                await saveOrgRules(rules);
+                await saveOrgRules(rules, orgRules);
               } catch (e) {
                 throw new Error(errorText(e));
               }
