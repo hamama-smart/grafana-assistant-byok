@@ -109,6 +109,29 @@ describe('ChatView', () => {
     userStorage.getItem.mockImplementation(async () => null);
   });
 
+  it('keeps the chosen model when the list can’t be read', async () => {
+    const saved = (id: string | null) =>
+      userStorage.getItem.mockImplementation((async (k: string) =>
+        k === 'preferences' && id ? JSON.stringify({ model: id }) : null) as never);
+    saved('any/other');
+    fetchModels.mockRejectedValue(new Error('502'));
+    streamCompletion.mockResolvedValue({ content: 'Hi', reasoning: '', toolCalls: [], finishReason: 'stop' });
+    const view = render(<ChatView variant="page" />);
+    await waitFor(() => expect(fetchModels).toHaveBeenCalled());
+    // The list works again by the time of the message, which gets the model's abilities.
+    fetchModels.mockResolvedValue({
+      models: [{ id: 'any/other', label: 'Any Other', contextLength: 1000000, vision: true }],
+    });
+    fireEvent.change(screen.getByTestId(testIds.chat.input), { target: { value: 'hello' } });
+    fireEvent.click(screen.getByTestId(testIds.chat.send));
+    await waitFor(() => expect(streamCompletion).toHaveBeenCalled());
+    const sent = streamCompletion.mock.calls[0][0];
+    expect(sent.model).toBe('any/other');
+    expect(sent.tools.map((t: { function: { name: string } }) => t.function.name)).toContain('look_at_dashboard');
+    view.unmount();
+    saved(null);
+  });
+
   it('answers with thinking, tools, the chosen model and usage', async () => {
     streamCompletion
       .mockImplementationOnce(async (_req, onUpdate) => {

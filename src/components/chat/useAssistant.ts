@@ -131,6 +131,8 @@ function loadConfig(): Promise<AssistantConfig> {
 type Catalog = Awaited<ReturnType<typeof fetchModels>>;
 let catalogPromise: Promise<Catalog> | null = null;
 let catalogAt = 0;
+/** The last list that could be read, for new chat views. */
+let lastCatalog: Catalog | null = null;
 /** All the models users can pick. Only read when needed: there can be hundreds. */
 function loadCatalog(): Promise<Catalog> {
   if (!catalogPromise || Date.now() - catalogAt > CONFIG_TTL_MS) {
@@ -138,8 +140,12 @@ function loadCatalog(): Promise<Catalog> {
     const mine = fetchModels()
       .catch((): Catalog => ({ models: [], error: 'The other models can’t be listed right now.' }))
       .then((c) => {
-        if (c.error && catalogPromise === mine) {
-          catalogPromise = null;
+        if (catalogPromise === mine) {
+          if (c.error) {
+            catalogPromise = null;
+          } else {
+            lastCatalog = c;
+          }
         }
         return c;
       });
@@ -154,6 +160,7 @@ const titleCache = new Map<string, Promise<{ title?: string; panels: Map<string,
 export function resetAssistantCaches() {
   configPromise = null;
   catalogPromise = null;
+  lastCatalog = null;
   datasourcesCache = null;
   appsPromise = null;
   titleCache.clear();
@@ -330,7 +337,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
   const components = usePageComponents();
   const extensions = useAssistantExtensions();
   const [savedConfig, setSavedConfig] = useState<AssistantConfig | null>(null);
-  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [catalog, setCatalog] = useState<Catalog | null>(() => lastCatalog);
   /** The configuration, with every model known so far. */
   const assistantConfig = useMemo<AssistantConfig | null>(() => {
     if (!savedConfig) {
@@ -340,7 +347,19 @@ export function useAssistant(opts: { trackPage: boolean }) {
     const ids = new Set(recommended.map((m) => m.id));
     return { ...savedConfig, models: [...recommended, ...(catalog?.models ?? []).filter((m) => !ids.has(m.id))] };
   }, [savedConfig, catalog]);
-  const loadModels = useCallback(() => void loadCatalog().then(setCatalog), []);
+  const loadModels = useCallback(
+    // A list that can't be read right now says nothing about the models known before.
+    () => void loadCatalog().then((c) => setCatalog((old) => (c.error && old ? { ...old, error: c.error } : c))),
+    []
+  );
+  /** A model's abilities. The list may not have been read yet when a message is sent. */
+  const findModel = useCallback(
+    async (id: string | undefined) => {
+      const known = assistantConfig?.models.find((m) => m.id === id);
+      return known || !assistantConfig || !id ? known : (await loadCatalog()).models.find((m) => m.id === id);
+    },
+    [assistantConfig]
+  );
   const [health, setHealth] = useState<Health>({ state: 'loading' });
   const [userRules, setUserRules] = useState<Rule[]>([]);
   const prefsLoaded = useRef(false);
@@ -390,7 +409,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
     const known = assistantConfig.models.some((m) => m.id === chosenModel);
     if (!known && chosenModel && !catalog) {
       loadModels();
-    } else if (!known) {
+    } else if (!known && !(chosenModel && catalog?.error)) {
       store.setModel(assistantConfig.defaultModel);
       store.setContextSize(prefsRef.current.contextSizes?.[assistantConfig.defaultModel]);
     }
@@ -498,8 +517,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
   /** The tools offered to the model (browser tools + Grafana MCP tools). */
   const buildTools = useCallback(
     async (model: string | undefined) => {
-      const modelInfo = assistantConfig?.models.find((m) => m.id === model);
-      const dsList = await datasources();
+      const [modelInfo, dsList] = await Promise.all([findModel(model), datasources()]);
       const typeOf = (uid: string) => dsList?.find((d) => d.uid === uid)?.type;
       const clientTools: ClientTool[] = buildClientTools({
         datasourceTypeOf: typeOf,
@@ -527,7 +545,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
       ];
       return { clientTools, clientNames, tools, modelInfo };
     },
-    [assistantConfig, mutationApi, extensions, userStorage, client]
+    [findModel, mutationApi, extensions, userStorage, client]
   );
 
   // Development builds only: lets scripts call the browser tools directly
@@ -578,7 +596,7 @@ export function useAssistant(opts: { trackPage: boolean }) {
       },
       compact: async (conversation, { force, next }, signal) => {
         const model = store.getState().model;
-        const modelInfo = assistantConfig?.models.find((m) => m.id === model);
+        const modelInfo = await findModel(model);
         const size = effectiveContextSize(modelInfo, store.getState().contextSize);
         const budget = size - outputReserve(size);
         const fixed =
@@ -712,7 +730,19 @@ export function useAssistant(opts: { trackPage: boolean }) {
         };
       },
     }),
-    [client, mutationApi, extensions, user, userRules, pageItems, assistantConfig, buildTools, store, toolDefs]
+    [
+      client,
+      mutationApi,
+      extensions,
+      user,
+      userRules,
+      pageItems,
+      assistantConfig,
+      findModel,
+      buildTools,
+      store,
+      toolDefs,
+    ]
   );
 
   const send = useCallback(

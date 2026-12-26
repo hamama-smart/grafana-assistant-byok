@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { css } from '@emotion/css';
 import { AppPluginMeta, GrafanaTheme2, PluginConfigPageProps, PluginMeta } from '@grafana/data';
 import { getBackendSrv } from '@grafana/runtime';
@@ -11,6 +11,7 @@ import {
   IconButton,
   Input,
   InlineSwitch,
+  LoadingPlaceholder,
   SecretInput,
   Stack,
   Text,
@@ -23,6 +24,7 @@ import { RulesEditor } from '../rules/RulesEditor';
 import { saveOrgRules } from '../chat/SettingsPanel';
 import { resetAssistantCaches } from '../chat/useAssistant';
 import { errorText } from '../errorText';
+import { PluginSettings, readSettings, updateSettings } from '../../assistant/settings';
 import { parseDollars } from '../../assistant/usage';
 import { UsageLimits } from './UsageLimits';
 
@@ -38,6 +40,8 @@ interface ModelRow {
   /** Dollars per million tokens, for providers that don't list prices. */
   promptPrice?: number;
   completionPrice?: number;
+  /** For repeated input, which many providers charge less for. */
+  cachedPrice?: number;
 }
 
 /** A model row on the page; `key` tells rows apart while they are edited and removed. */
@@ -93,13 +97,23 @@ function TokenInput({
 }
 
 /** A price in dollars per million tokens; text that isn't one gives NaN. */
-function PriceInput({ value, onChange, label }: { value?: number; onChange: (v?: number) => void; label: string }) {
+function PriceInput({
+  value,
+  onChange,
+  label,
+  placeholder = 'unknown',
+}: {
+  value?: number;
+  onChange: (v?: number) => void;
+  label: string;
+  placeholder?: string;
+}) {
   const [text, setText] = useState(value === undefined ? '' : String(value));
   return (
     <Input
       value={text}
       prefix="$"
-      placeholder="unknown"
+      placeholder={placeholder}
       invalid={Number.isNaN(value)}
       aria-label={label}
       inputMode="decimal"
@@ -167,18 +181,43 @@ interface JsonData {
   defaultModel?: string;
   defaultEffort?: string;
   orgRules?: unknown;
+  limits?: unknown;
 }
 
 export type AppConfigProps = PluginConfigPageProps<AppPluginMeta<JsonData>>;
 
 const EFFORTS = ['none', 'low', 'medium', 'high'].map((e) => ({ label: e, value: e }));
 
-/** Admin configuration: provider key, allowed models, defaults, org rules. */
-export default function AppConfig({ plugin }: AppConfigProps) {
+/** Admin configuration: provider key, recommended models, defaults, org rules, usage limits. */
+export default function AppConfig(_props: AppConfigProps) {
+  // Not from `plugin.meta`: Grafana keeps that from before the last save.
+  const [settings, setSettings] = useState<PluginSettings | null>(null);
+  const [error, setError] = useState('');
+  const load = useCallback(() => {
+    readSettings().then(
+      (s) => {
+        setSettings(s);
+        setError('');
+      },
+      (e) => setError(errorText(e))
+    );
+  }, []);
+  useEffect(load, [load]);
+  if (error) {
+    return (
+      <Alert title="Couldn’t read the settings" severity="error" buttonContent="Try again" onRemove={load}>
+        {error}
+      </Alert>
+    );
+  }
+  return settings ? <ConfigForm settings={settings} /> : <LoadingPlaceholder text="Loading the settings…" />;
+}
+
+function ConfigForm({ settings }: { settings: PluginSettings }) {
   const styles = useStyles2(getStyles);
-  const { enabled, pinned, jsonData, secureJsonFields } = plugin.meta;
+  const { secureJsonFields } = settings;
+  const jsonData = settings.jsonData as JsonData | undefined;
   const [providerUrl, setProviderUrl] = useState(jsonData?.providerUrl ?? DEFAULT_URL);
-  const [savedUrl, setSavedUrl] = useState(providerUrl);
   const [apiKey, setApiKey] = useState('');
   const [keySet, setKeySet] = useState(Boolean(secureJsonFields?.apiKey));
   // Reset was clicked: the saved key goes away on save, unless a new one is entered.
@@ -194,6 +233,9 @@ export default function AppConfig({ plugin }: AppConfigProps) {
   const [orgRules, setOrgRules] = useState<Rule[]>(parseRules(jsonData?.orgRules));
   const [orgDraft, setOrgDraft] = useState<Rule[] | null>(null);
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  /** Counts the saves. */
+  const [revision, setRevision] = useState(0);
   // Context windows detected from the provider, shown as placeholders.
   const [detected, setDetected] = useState<Record<string, { contextLength?: number; defaultContext?: number }>>({});
   useEffect(() => {
@@ -203,25 +245,29 @@ export default function AppConfig({ plugin }: AppConfigProps) {
         setDetected(Object.fromEntries((c.models ?? []).map((m) => [m.id, m])))
       )
       .catch(() => {});
-  }, []);
+  }, [revision]);
 
   // The provider's models: suggestions for model IDs, and their capabilities.
   const [offered, setOffered] = useState<ProviderModel[]>([]);
+  /** The provider was asked for its models, whether or not it has a list. */
+  const [asked, setAsked] = useState(false);
   const [check, setCheck] = useState<{ ok: boolean; text: string } | null>(null);
   const [checking, setChecking] = useState(false);
   useEffect(() => {
     checkProvider({})
       .then((r) => setOffered(r.models ?? []))
-      .catch(() => {});
-  }, []);
+      .catch(() => {})
+      .finally(() => setAsked(true));
+  }, [revision]);
   const offeredById = new Map(offered.map((m) => [m.id, m]));
 
   /** The provider doesn't say what the model costs (OpenRouter reports it with every answer). */
   const needsPrice = (m: ModelRow) =>
     m.promptPrice !== undefined ||
     m.completionPrice !== undefined ||
+    m.cachedPrice !== undefined ||
     (m.id.trim() !== '' &&
-      offered.length > 0 &&
+      asked &&
       !offeredById.get(m.id.trim())?.promptPrice &&
       !/(^|\.)openrouter\.ai$/.test(hostOf(providerUrl)));
 
@@ -257,7 +303,7 @@ export default function AppConfig({ plugin }: AppConfigProps) {
   const changeModelId = (i: number, id: string) => {
     const known = offeredById.get(id.trim());
     const row = models[i];
-    const noPrice = { promptPrice: undefined, completionPrice: undefined };
+    const noPrice = { promptPrice: undefined, completionPrice: undefined, cachedPrice: undefined };
     // A label the admin typed stays; one that came from the previous ID is replaced.
     const automatic = !row.label || row.label === row.id || row.label === offeredById.get(row.id.trim())?.name;
     updateModel(
@@ -292,44 +338,46 @@ export default function AppConfig({ plugin }: AppConfigProps) {
       (m) =>
         Number.isNaN(m.promptPrice) ||
         Number.isNaN(m.completionPrice) ||
+        Number.isNaN(m.cachedPrice) ||
+        (m.cachedPrice !== undefined && m.promptPrice === undefined) ||
         (m.promptPrice === undefined) !== (m.completionPrice === undefined)
     );
     if (priced) {
-      setStatus({ ok: false, text: `Enter both prices of ${priced.label} in dollars, e.g. 0.25, or neither.` });
-      return;
-    }
-    if (keySet && !apiKey && hostOf(providerUrl) !== hostOf(savedUrl)) {
-      // Otherwise the next message would send the old provider's key to the new server.
       setStatus({
         ok: false,
-        text: `The saved API key is for ${hostOf(savedUrl)}. To use ${hostOf(providerUrl)}, click Reset next to the key and enter the key for it.`,
+        text: `Enter the input and output prices of ${priced.label} in dollars, e.g. 0.25, or none.`,
       });
       return;
     }
     const removeKey = keyReset && !apiKey;
+    setSaving(true);
     try {
-      // Merge into the stored settings so rules saved separately are kept.
-      const current = await getBackendSrv().get(`/api/plugins/${PLUGIN_ID}/settings`);
-      await getBackendSrv().post(`/api/plugins/${PLUGIN_ID}/settings`, {
-        enabled: current.enabled ?? enabled ?? true,
-        pinned: current.pinned ?? pinned ?? true,
-        jsonData: {
-          ...(current.jsonData ?? jsonData ?? {}),
-          providerUrl: providerUrl.trim(),
-          models: clean,
-          defaultModel: clean.some((m) => m.id === defaultModel) ? defaultModel : clean[0].id,
-          defaultEffort,
-          // Rules edited but not saved with their own button are saved too.
-          ...(orgDraft ? { orgRules: cleanRules(orgDraft) } : {}),
-        },
-        ...(apiKey || removeKey ? { secureJsonData: { apiKey } } : {}),
+      await updateSettings((current) => {
+        const savedHost = hostOf((current.jsonData as JsonData | undefined)?.providerUrl ?? DEFAULT_URL);
+        if (current.secureJsonFields?.apiKey && !apiKey && !removeKey && hostOf(providerUrl) !== savedHost) {
+          // Otherwise the next message would send the old provider's key to the new server.
+          throw new Error(
+            `The saved API key is for ${savedHost}. To use ${hostOf(providerUrl)}, click Reset next to the key and enter the key for it.`
+          );
+        }
+        return {
+          jsonData: {
+            providerUrl: providerUrl.trim(),
+            models: clean,
+            defaultModel: clean.some((m) => m.id === defaultModel) ? defaultModel : clean[0].id,
+            defaultEffort,
+            // Rules edited but not saved with their own button are saved too.
+            ...(orgDraft ? { orgRules: cleanRules(orgDraft) } : {}),
+          },
+          ...(apiKey || removeKey ? { secureJsonData: { apiKey } } : {}),
+        };
       });
       if (apiKey) {
         setKeySet(true);
         setApiKey('');
       }
       setKeyReset(false);
-      setSavedUrl(providerUrl);
+      setRevision((n) => n + 1);
       resetAssistantCaches();
       if (orgDraft) {
         setOrgRules(cleanRules(orgDraft));
@@ -342,6 +390,8 @@ export default function AppConfig({ plugin }: AppConfigProps) {
       });
     } catch (e) {
       setStatus({ ok: false, text: errorText(e) });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -494,6 +544,15 @@ export default function AppConfig({ plugin }: AppConfigProps) {
                         onChange={(v) => updateModel(i, { completionPrice: v })}
                       />
                     </Field>
+                    <Field label="Cached input price" description="If your provider has one" className={styles.small}>
+                      <PriceInput
+                        key={m.id}
+                        label={`Cached input price of ${m.label || m.id}`}
+                        placeholder="same as input"
+                        value={m.cachedPrice}
+                        onChange={(v) => updateModel(i, { cachedPrice: v })}
+                      />
+                    </Field>
                   </>
                 )}
               </div>
@@ -563,10 +622,12 @@ export default function AppConfig({ plugin }: AppConfigProps) {
         </Alert>
       )}
       <div>
-        <Button onClick={save}>Save settings</Button>
+        <Button onClick={() => void save()} disabled={saving} icon={saving ? 'spinner' : undefined}>
+          {saving ? 'Saving…' : 'Save settings'}
+        </Button>
       </div>
 
-      <UsageLimits saved={(jsonData as { limits?: unknown } | undefined)?.limits} />
+      <UsageLimits saved={jsonData?.limits} revision={revision} />
     </div>
   );
 }

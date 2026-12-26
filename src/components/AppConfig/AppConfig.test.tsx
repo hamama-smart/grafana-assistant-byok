@@ -11,6 +11,7 @@ jest.mock('@grafana/runtime', () => ({
 jest.mock('../chat/useAssistant', () => ({ resetAssistantCaches: jest.fn() }));
 jest.mock('../chat/SettingsPanel', () => ({ saveOrgRules: jest.fn() }));
 
+let stored: object;
 const URL_A = 'https://a.example/v1';
 const offered = [
   { id: 'x/big', name: 'Big', vision: true, reasoning: true },
@@ -18,7 +19,9 @@ const offered = [
 ];
 
 async function show(models = [{ id: 'one', label: 'One', reasoning: false }] as object[]) {
-  const meta = { enabled: true, jsonData: { providerUrl: URL_A, models }, secureJsonFields: { apiKey: true } };
+  stored = { enabled: true, jsonData: { providerUrl: URL_A, models }, secureJsonFields: { apiKey: true } };
+  // What Grafana hands over can be from before the last save.
+  const meta = { enabled: true, jsonData: { providerUrl: 'https://old.example/v1' } };
   render(<AppConfig {...({ plugin: { meta }, query: {} } as unknown as AppConfigProps)} />);
   await waitFor(() => expect(post).toHaveBeenCalled());
   post.mockClear();
@@ -34,7 +37,7 @@ const type = (el: HTMLElement, value: string) => {
 describe('configuration page', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    get.mockResolvedValue({});
+    get.mockImplementation(async (url: string) => (url.endsWith('/settings') ? stored : {}));
     post.mockResolvedValue({ models: offered });
   });
 
@@ -81,12 +84,47 @@ describe('configuration page', () => {
     await show([{ id: 'one', label: 'One', reasoning: false }]);
     type(await screen.findByLabelText('Input price of One'), '0.25');
     save();
-    await screen.findByText(/both prices of One/);
+    await screen.findByText(/input and output prices of One/);
     expect(settings()).toBeUndefined();
     type(screen.getByLabelText('Output price of One'), '1');
+    type(screen.getByLabelText('Cached input price of One'), '0.1');
     save();
     await screen.findByText('Saved');
-    expect(settings().jsonData.models[0]).toMatchObject({ promptPrice: 0.25, completionPrice: 1 });
+    expect(settings().jsonData.models[0]).toMatchObject({
+      promptPrice: 0.25,
+      completionPrice: 1,
+      cachedPrice: 0.1,
+    });
+  });
+
+  it('asks for prices also when the provider has no list of models', async () => {
+    post.mockResolvedValue({ modelsError: 'GET /models returned 404' });
+    await show();
+    expect(await screen.findByLabelText('Input price of One')).toBeInTheDocument();
+  });
+
+  it('checks the key against the server that is saved now, not when the page opened', async () => {
+    await show();
+    stored = { ...stored, jsonData: { providerUrl: 'https://new.example/v1' } };
+    save();
+    await screen.findByText(/saved API key is for new\.example/);
+    expect(settings()).toBeUndefined();
+  });
+
+  it('asks the provider and the usage again after a save', async () => {
+    await show();
+    get.mockClear();
+    save();
+    await screen.findByText('Saved');
+    await waitFor(() => expect(post.mock.calls.map(([url]) => url)).toContainEqual(expect.stringMatching(/check$/)));
+    expect(get.mock.calls.map(([url]) => url)).toContainEqual(expect.stringMatching(/usage\/all$/));
+  });
+
+  it('says so when the settings can’t be read', async () => {
+    get.mockRejectedValue({ data: { message: 'Database is locked' } });
+    render(<AppConfig {...({ plugin: { meta: {} }, query: {} } as unknown as AppConfigProps)} />);
+    expect(await screen.findByText('Database is locked')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save settings' })).not.toBeInTheDocument();
   });
 
   it('does not save an unreadable context size', async () => {

@@ -3,6 +3,7 @@
 
 import { getBackendSrv } from '@grafana/runtime';
 import { PLUGIN_ID } from '../constants';
+import { updateSettings } from './settings';
 
 export interface Usage {
   cost: number;
@@ -61,15 +62,37 @@ export async function fetchAllUsage(): Promise<AllUsage | null> {
   return Array.isArray(u?.users) ? u : null;
 }
 
-/** Saves the limits, keeping the plugin's other settings (Grafana lets only admins do it). */
-export async function saveLimits(limits: Limits): Promise<void> {
-  const url = `/api/plugins/${PLUGIN_ID}/settings`;
-  const current = await getBackendSrv().get(url, undefined, undefined, quiet);
-  await getBackendSrv().post(
-    url,
-    { enabled: current.enabled, pinned: current.pinned, jsonData: { ...(current.jsonData ?? {}), limits } },
-    quiet
-  );
+/** The entry for the same user: by permanent ID, or by login where one has no ID. */
+export function sameUser(a: { uid: string; login: string }, b: { uid: string; login: string }): boolean {
+  return a.uid && b.uid ? a.uid === b.uid : a.login === b.login;
+}
+
+/** Applies what an admin changed (`before` to `after`) to the limits as they are now. */
+export function mergeLimits(before: Limits, after: Limits, now: Limits): Limits {
+  const users = [...now.users];
+  for (const u of [...before.users, ...after.users]) {
+    const old = before.users.find((x) => sameUser(x, u));
+    const edited = after.users.find((x) => sameUser(x, u));
+    if (old && edited && old.limit === edited.limit) {
+      continue;
+    }
+    const i = users.findIndex((x) => sameUser(x, u));
+    users.splice(i === -1 ? users.length : i, i === -1 ? 0 : 1, ...(edited ? [edited] : []));
+  }
+  return { default: after.default === before.default ? now.default : after.default, users };
+}
+
+/**
+ * Saves what an admin changed, and returns all limits as they are then. Another
+ * admin may have changed other limits since the page was opened.
+ */
+export async function saveLimits(before: Limits, after: Limits): Promise<Limits> {
+  let limits = after;
+  await updateSettings((current) => {
+    limits = mergeLimits(before, after, parseLimits(current.jsonData?.limits));
+    return { jsonData: { limits } };
+  });
+  return limits;
 }
 
 const amount = (v: unknown): number | null => (typeof v === 'number' && v >= 0 ? v : null);

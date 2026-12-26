@@ -1,10 +1,10 @@
 import React from 'react';
 import { css } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
-import { getBackendSrv } from '@grafana/runtime';
 import { LinkButton, Text, useStyles2 } from '@grafana/ui';
 import { PLUGIN_ID } from '../../constants';
 import { Rule } from '../../assistant/rules';
+import { updateSettings } from '../../assistant/settings';
 import type { OwnUsage } from '../../assistant/usage';
 import { RulesEditor } from '../rules/RulesEditor';
 import { UsageSummary } from '../usage/OwnUsage';
@@ -22,12 +22,7 @@ interface Props {
 
 /** Saves org rules into the plugin's jsonData, keeping the other settings (admin only; Grafana enforces it). */
 export async function saveOrgRules(rules: Rule[]) {
-  const current = await getBackendSrv().get(`/api/plugins/${PLUGIN_ID}/settings`);
-  await getBackendSrv().post(`/api/plugins/${PLUGIN_ID}/settings`, {
-    enabled: current.enabled,
-    pinned: current.pinned,
-    jsonData: { ...(current.jsonData ?? {}), orgRules: rules },
-  });
+  await updateSettings(() => ({ jsonData: { orgRules: rules } }));
 }
 
 export function SettingsPanel({ userRules, onSaveUserRules, orgRules, isAdmin, onOrgRulesSaved, usage }: Props) {

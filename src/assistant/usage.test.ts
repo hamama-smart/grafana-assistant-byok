@@ -1,4 +1,4 @@
-import { formatDollars, parseDollars, parseLimits, percentUsed, resetDay } from './usage';
+import { formatDollars, mergeLimits, parseDollars, parseLimits, percentUsed, resetDay } from './usage';
 
 jest.mock('@grafana/runtime', () => ({ getBackendSrv: jest.fn() }));
 
@@ -17,6 +17,19 @@ describe('usage limits', () => {
     const l = parseLimits({ default: 0, users: [{ uid: 'u1', login: 'ann', limit: null }, { limit: 3 }] });
     expect(l).toEqual({ default: 0, users: [{ uid: 'u1', login: 'ann', limit: null }] });
     expect(parseLimits(undefined)).toEqual({ default: null, users: [] });
+  });
+
+  it('changes only the limits the admin touched', () => {
+    const user = (uid: string, limit: number | null) => ({ uid, login: uid, limit });
+    const before = { default: 5, users: [user('ann', 1), user('bob', 2), user('cat', 3)] };
+    // Meanwhile another admin changed the default and Cat, and added Dan.
+    const now = { default: 9, users: [user('ann', 1), user('bob', 2), user('cat', 30), user('dan', 4)] };
+    const after = { default: 5, users: [user('ann', 10), user('cat', 3), user('eve', null)] };
+    expect(mergeLimits(before, after, now)).toEqual({
+      default: 9,
+      users: [user('ann', 10), user('cat', 30), user('dan', 4), user('eve', null)],
+    });
+    expect(mergeLimits(before, { ...before, default: null }, now)).toEqual({ ...now, default: null });
   });
 
   it('shows amounts, never a full bar before the limit is reached', () => {

@@ -9,8 +9,10 @@ jest.mock('@grafana/runtime', () => ({
 }));
 
 let usage: object;
+let stored: object | undefined;
 
 async function show(saved?: object) {
+  stored = saved;
   render(<UsageLimits saved={saved} />);
   await screen.findByText(/Everyone this month/);
 }
@@ -35,7 +37,7 @@ describe('usage limits', () => {
     get.mockImplementation(async (url: string) =>
       url.endsWith('/usage/all')
         ? usage
-        : { enabled: true, pinned: true, jsonData: { providerUrl: 'https://x', orgRules: ['r'] } }
+        : { enabled: true, pinned: true, jsonData: { providerUrl: 'https://x', orgRules: ['r'], limits: stored } }
     );
     post.mockResolvedValue({});
   });
@@ -87,6 +89,20 @@ describe('usage limits', () => {
     fireEvent.click(saveButton());
     expect(await screen.findByText(message)).toBeInTheDocument();
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it('keeps what another admin changed meanwhile, and shows it', async () => {
+    await show({ default: 5, users: [] });
+    stored = { default: 5, users: [{ uid: 'u2', login: 'bob', limit: 1 }] };
+    pick('ann', 'No limit');
+    fireEvent.click(saveButton());
+    expect(screen.getByLabelText('Default monthly limit per user')).toBeDisabled();
+    await screen.findByText('Limits saved');
+    expect(savedLimits().users).toEqual([
+      { uid: 'u2', login: 'bob', limit: 1 },
+      { uid: 'u1', login: 'ann', limit: null },
+    ]);
+    expect(screen.getByLabelText('Monthly limit for bob-renamed')).toHaveValue('1');
   });
 
   it('warns about models without a price and unsaved usage', async () => {

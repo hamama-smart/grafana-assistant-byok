@@ -183,6 +183,8 @@ const getStyles = (theme: GrafanaTheme2) => ({
     padding: theme.spacing(0.75, 1),
     borderRadius: theme.shape.radius.default,
     cursor: 'pointer',
+    // Room for the group's name, which stays on top while scrolling.
+    scrollMarginTop: theme.spacing(4),
     '& > svg': { flexShrink: 0, marginTop: theme.spacing(0.5), color: theme.colors.primary.text },
   }),
   active: css({ background: theme.colors.action.hover }),

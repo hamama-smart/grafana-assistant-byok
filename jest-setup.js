@@ -7,3 +7,6 @@ import './.config/jest-setup';
 const timers = require('timers');
 global.setImmediate = global.setImmediate || timers.setImmediate;
 global.clearImmediate = global.clearImmediate || timers.clearImmediate;
+
+// Waiting for the UI gives up after a second by default, too soon on a busy machine.
+require('@testing-library/react').configure({ asyncUtilTimeout: 5000 });

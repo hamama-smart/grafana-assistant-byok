@@ -86,10 +86,10 @@ GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
 ## Usage limits
 
 - Limits are set under **Usage limits** on the plugin's Configuration page. Users see their own usage in the chat under **Rules and usage**, and a notice from 80% of their limit.
-- The plugin's backend checks the limit before every request to the provider, so side-panel chats, inline AI and direct API calls all count. An answer that has started is finished, so the last one can go a little over.
-- Costs come from the provider's own report (OpenRouter sends one), else from its price list. For a provider that has neither, such as OpenAI's own API, enter the prices of your recommended models. Users with a limit can't use a model nobody knows the price of.
-- Counts are kept in Grafana's database, which needs the managed service accounts set up above (`GF_AUTH_MANAGED_SERVICE_ACCOUNTS_ENABLED` and the `externalServiceAccounts` toggle). Without them, counts start over when Grafana restarts, and the page says so.
-- Months start at midnight UTC. A limit follows the user when they change their login.
+- The plugin's backend checks the limit before every request to the provider, so side-panel chats, inline AI and direct API calls all count. An answer that has started is finished, so the last one can go a little over. For the same reason, a user with a limit gets at most three answers at a time.
+- Costs come from the provider's own report (OpenRouter sends one), else from its price list. For a provider that has neither, such as OpenAI's own API, enter the prices of your recommended models. If your provider charges less for repeated (cached) input, enter that price too; otherwise all input counts at the full price, and the real bill is lower. Users with a limit can't use a model nobody knows the price of.
+- Counts are kept in Grafana's database, which needs the managed service accounts set up above (`GF_AUTH_MANAGED_SERVICE_ACCOUNTS_ENABLED` and the `externalServiceAccounts` toggle). Without them, counts start over when Grafana restarts, and the page says so. Every organization has its own limits and counts.
+- Months start at midnight UTC. A limit belongs to the user's account, so changing the login or email doesn't get around it.
 
 ## Data and security
 

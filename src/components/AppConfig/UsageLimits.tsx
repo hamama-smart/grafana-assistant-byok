@@ -25,6 +25,7 @@ import {
   parseDollars,
   parseLimits,
   resetDay,
+  sameUser as same,
   saveLimits,
 } from '../../assistant/usage';
 import { errorText } from '../errorText';
@@ -53,8 +54,6 @@ const KINDS: Array<{ label: string; value: Kind }> = [
 ];
 
 const text = (v: number | null) => (v === null ? '' : String(v));
-const same = (a: { uid: string; login: string }, b: { uid: string; login: string }) =>
-  a.uid && b.uid ? a.uid === b.uid : a.login === b.login;
 
 function draftOf(l: Limits): Draft {
   return {
@@ -96,12 +95,14 @@ function DollarInput({
   label,
   placeholder,
   required,
+  disabled,
 }: {
   value: string;
   onChange: (text: string) => void;
   label: string;
   placeholder?: string;
   required?: boolean;
+  disabled?: boolean;
 }) {
   const v = parseDollars(value);
   return (
@@ -113,6 +114,7 @@ function DollarInput({
       invalid={Number.isNaN(v) || (required && v === null)}
       aria-label={label}
       inputMode="decimal"
+      disabled={disabled}
       width={14}
     />
   );
@@ -121,10 +123,12 @@ function DollarInput({
 interface Props {
   /** `jsonData.limits` from the plugin's settings. */
   saved: unknown;
+  /** Changes when other settings were saved: prices may have been entered. */
+  revision?: number;
 }
 
 /** Monthly limits, and what everyone used this month. */
-export function UsageLimits({ saved }: Props) {
+export function UsageLimits({ saved, revision }: Props) {
   const styles = useStyles2(getStyles);
   const [stored, setStored] = useState(() => parseLimits(saved));
   const [draft, setDraft] = useState(() => draftOf(stored));
@@ -147,7 +151,7 @@ export function UsageLimits({ saved }: Props) {
   );
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, revision]);
 
   const limits = limitsOf(draft);
   const changed = fingerprint(limits) !== fingerprint(stored);
@@ -193,9 +197,9 @@ export function UsageLimits({ saved }: Props) {
     }
     setSaving(true);
     try {
-      await saveLimits(limits);
-      setStored(limits);
-      setDraft(draftOf(limits));
+      const now = await saveLimits(stored, limits);
+      setStored(now);
+      setDraft(draftOf(now));
       setStatus({ ok: true, text: 'The limits apply from the next message.' });
       void load();
     } catch (e) {
@@ -231,6 +235,7 @@ export function UsageLimits({ saved }: Props) {
             onChange={(text) => change({ default: text })}
             label="Default monthly limit per user"
             placeholder="No limit"
+            disabled={saving}
           />
         </Field>
       </div>
@@ -295,6 +300,7 @@ export function UsageLimits({ saved }: Props) {
                         <RadioButtonGroup
                           size="sm"
                           options={KINDS}
+                          disabled={saving}
                           value={r.kind}
                           onChange={(kind) => changeRow(r, { kind })}
                           aria-label={`Limit for ${r.login}`}
@@ -305,6 +311,7 @@ export function UsageLimits({ saved }: Props) {
                             onChange={(text) => changeRow(r, { amount: text })}
                             label={`Monthly limit for ${r.login}`}
                             required
+                            disabled={saving}
                           />
                         )}
                       </div>
@@ -324,6 +331,7 @@ export function UsageLimits({ saved }: Props) {
           width={36}
           options={options}
           value={null}
+          disabled={saving}
           placeholder="Set a limit for another user"
           aria-label="Set a limit for another user"
           onChange={(o) => {
@@ -343,7 +351,7 @@ export function UsageLimits({ saved }: Props) {
       )}
       <div className={styles.save}>
         <Button variant="secondary" onClick={() => void save()} disabled={saving || !changed}>
-          Save limits
+          {saving ? 'Saving…' : 'Save limits'}
         </Button>
         {changed && (
           <Text color="secondary" variant="bodySmall">
